@@ -145,10 +145,19 @@ def evaluate_candidates(windows: List[SpikeWindow],
     if selected:
         note = None
         if rejected:
-            note = (f"{len(rejected)} candidate moment(s) were rejected by "
-                    f"the retention bar (score below {threshold:g}/100 or "
-                    "not enough real speech/hook). See rejected moments "
-                    "for why.")
+            failed = sum(1 for item in rejected_items
+                         if not item[2]["retention_passed"])
+            parts = []
+            if failed:
+                parts.append(
+                    f"{failed} candidate moment(s) were rejected by the "
+                    f"retention bar (score below {threshold:g}/100 or not "
+                    "enough real speech/hook)")
+            if overflow:
+                parts.append(
+                    f"{len(overflow)} passed the bar but ranked below "
+                    f"the top {top}")
+            note = "; ".join(parts) + ". See rejected moments for why."
     else:
         note = (
             "No moment in this stream passed the retention bar "
