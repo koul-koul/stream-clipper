@@ -6,7 +6,14 @@ Detects hype moments in timestamped stream chat logs, cuts **-10s to +10s** vert
 
 ## Quick Start
 
-1. Run the built-in end-to-end demo (uses Python stdlib + FFmpeg—no extra installs needed):
+1. **Paste a YouTube or Twitch VOD link directly** (downloads video + YouTube live chat replay, detects chat spikes — or falls back to audio-energy peaks when chat isn't available — and cuts **-10s to +10s** vertical `1080×1920` Reels):
+   ```powershell
+   pip install -r requirements.txt
+   python -m src.main url "https://www.youtube.com/watch?v=YOUR_VOD_ID"
+   ```
+   *(For Twitch VOD chat replay, optionally install `pip install chat-downloader`.)*
+
+2. Run the built-in end-to-end demo (uses Python stdlib + FFmpeg—no extra installs needed):
    ```powershell
    python -m src.main demo
    ```

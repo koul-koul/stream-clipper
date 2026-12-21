@@ -8,6 +8,11 @@ from pathlib import Path
 
 from .clipper import build_review_queue, get_video_duration, require_binary
 from .detect_spikes import detect_chat_spikes, load_chat_log
+from .fetch_stream import (
+    detect_audio_energy_spikes,
+    download_stream_and_chat,
+    parse_youtube_live_chat,
+)
 from .instagram_publisher import publish_reel_from_queue
 
 
@@ -92,6 +97,21 @@ def main() -> None:
     demo_p.add_argument("--out", default="demo_output", help="Output folder")
     demo_p.add_argument("--mode", choices=["blur", "crop"], default="blur")
 
+    url_p = sub.add_parser(
+        "url",
+        help="Paste a YouTube or Twitch VOD link to auto-download, detect spikes, and cut Reels",
+    )
+    url_p.add_argument("url", help="YouTube or Twitch VOD URL (permitted streams only)")
+    url_p.add_argument("--work-dir", default="downloads", help="Folder for downloaded VOD & chat")
+    url_p.add_argument("--out", default="clips", help="Output folder for Reels + queue.json")
+    url_p.add_argument("--before", type=float, default=10.0, help="Seconds before spike")
+    url_p.add_argument("--after", type=float, default=10.0, help="Seconds after spike")
+    url_p.add_argument("--multiplier", type=float, default=2.8, help="Spike vs median threshold")
+    url_p.add_argument("--min-msgs", type=int, default=5, help="Min messages in peak bucket")
+    url_p.add_argument("--top", type=int, default=5, help="Max clips when using audio-energy fallback")
+    url_p.add_argument("--max-height", type=int, default=720, help="Max source download height")
+    url_p.add_argument("--mode", choices=["blur", "crop"], default="blur")
+
     clip_p = sub.add_parser("clip", help="Detect chat spikes and cut vertical 9:16 Reels")
     clip_p.add_argument("--video", required=True, help="Path to source video (.mp4/.mkv)")
     clip_p.add_argument("--chat", required=True, help="Path to chat log (.json or .csv)")
@@ -126,6 +146,60 @@ def main() -> None:
             mode=args.mode,
         )
         print(f"Detected {len(windows)} hype spike(s). Queue written to: {queue_path}")
+        print(json.dumps([w.to_dict() for w in windows], indent=2))
+        return
+
+    if args.command == "url":
+        print(f"Downloading permitted VOD and chat replay from: {args.url}")
+        video_path, chat_path = download_stream_and_chat(
+            url=args.url,
+            work_dir=Path(args.work_dir),
+            max_height=args.max_height,
+        )
+        duration = get_video_duration(video_path)
+        print(f"Downloaded video: {video_path} ({duration:.1f}s)")
+
+        windows = []
+        if chat_path is not None:
+            print(f"Parsing chat log: {chat_path}")
+            if chat_path.name.endswith(".live_chat.json"):
+                messages = parse_youtube_live_chat(chat_path)
+            else:
+                messages = load_chat_log(chat_path)
+            print(f"Loaded {len(messages)} chat message(s). Detecting hype spikes...")
+            windows = detect_chat_spikes(
+                messages,
+                before_seconds=args.before,
+                after_seconds=args.after,
+                multiplier_threshold=args.multiplier,
+                min_bucket_messages=args.min_msgs,
+                video_duration=duration,
+            )
+
+        if not windows:
+            print(
+                "No chat replay spikes found (or chat unavailable). "
+                "Falling back to FFmpeg audio-energy peak detection..."
+            )
+            windows = detect_audio_energy_spikes(
+                video_path=video_path,
+                before_seconds=args.before,
+                after_seconds=args.after,
+                top_n=args.top,
+                video_duration=duration,
+            )
+
+        if not windows:
+            print("No hype moments detected.")
+            return
+
+        queue_path = build_review_queue(
+            video_path=video_path,
+            windows=windows,
+            output_dir=Path(args.out),
+            mode=args.mode,
+        )
+        print(f"Cut {len(windows)} vertical Reel(s). Review queue: {queue_path}")
         print(json.dumps([w.to_dict() for w in windows], indent=2))
         return
 

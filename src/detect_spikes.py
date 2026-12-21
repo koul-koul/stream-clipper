@@ -57,8 +57,13 @@ def load_chat_log(path: Path) -> List[ChatMessage]:
             for entry in raw:
                 if not isinstance(entry, dict):
                     continue
-                t = float(entry.get("time", entry.get("timestamp", 0.0)))
-                user = str(entry.get("user", "viewer"))
+                t = float(entry.get("time", entry.get("time_in_seconds", entry.get("timestamp", 0.0))))
+                author_obj = entry.get("author")
+                user = str(
+                    entry.get("user")
+                    or (author_obj.get("name") if isinstance(author_obj, dict) else None)
+                    or "viewer"
+                )
                 body = str(entry.get("message", entry.get("text", ""))).strip()
                 if body:
                     messages.append(ChatMessage(time=t, user=user, message=body))
