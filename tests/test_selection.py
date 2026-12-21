@@ -77,6 +77,28 @@ class TestSelection(unittest.TestCase):
         self.assertGreaterEqual(win.clip_end - win.clip_start, 14.0)
         self.assertLessEqual(win.clip_end - win.clip_start, 46.0)
 
+    def test_music_only_captions_are_unverified_not_a_verified_pass(self):
+        # [music]-only caption track: retention cannot be verified, so
+        # the candidate is labelled unverified with no score -- never a
+        # verified pass at exactly the threshold.
+        windows = [_win("audio-001-100s", 100.0, multiplier=9.0)]
+        fused = {windows[0].id: {"signals": ["volume"], "tier": 3,
+                                 "priority_label": "Volume only",
+                                 "chat_score": 0.0, "volume_score": 9.0,
+                                 "combined_score": 9.0,
+                                 "audio_peak_time": 100.0, "source": "audio"}}
+        selected, retention, rejected, note = evaluate_candidates(
+            windows, fused, _cues(90, MUSIC), "audio", 200.0,
+            top=5, threshold=45.0)
+        self.assertEqual([w.id for w in selected], ["audio-001-100s"])
+        data = retention["audio-001-100s"]
+        self.assertTrue(data["retention_unverified"])
+        self.assertIsNone(data["retention_score"])
+        self.assertIsNone(data["retention_passed"])
+        self.assertEqual(
+            data["retention_unverified_code"], "no_speech_in_transcript")
+        self.assertIn("retention-unverified", note)
+
     def test_no_candidate_passes_says_so_honestly(self):
         windows = [_win("audio-001-100s", 100.0, multiplier=9.0)]
         fused = {windows[0].id: {"signals": ["volume"], "tier": 3,
@@ -85,7 +107,7 @@ class TestSelection(unittest.TestCase):
                                  "combined_score": 9.0,
                                  "audio_peak_time": 100.0, "source": "audio"}}
         selected, _retention, rejected, note = evaluate_candidates(
-            windows, fused, _cues(90, MUSIC), "audio", 200.0,
+            windows, fused, _cues(90, PRODUCTION), "audio", 200.0,
             top=5, threshold=45.0)
         self.assertEqual(selected, [])
         self.assertEqual(len(rejected), 1)
