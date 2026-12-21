@@ -594,6 +594,64 @@ _INSTALL_NOTE = (
 )
 
 
+def _wav_samples(wav_path: Path):
+    """16 kHz mono float32 samples from a WAV file (stdlib + numpy).
+
+    Passing samples to faster-whisper instead of a file path avoids its
+    PyAV decode path, which breaks when the installed av version drifts
+    from what faster-whisper expects (metadata_errors kwarg). numpy is
+    a faster-whisper dependency, so it is present whenever this runs.
+    """
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as handle:
+        frames = handle.readframes(handle.getnframes())
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+    if width != 2:
+        raise CaptionsUnavailable(
+            f"Expected 16-bit WAV samples, got {width * 8}-bit.")
+    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
+    return samples / 32768.0
+
+
+def _extract_wav(ffmpeg: str, source: Path, dest: Path,
+                 start: Optional[float] = None,
+                 duration: Optional[float] = None) -> None:
+    import subprocess
+
+    cmd = [ffmpeg, "-y", "-v", "error"]
+    if start is not None:
+        cmd += ["-ss", f"{start:.2f}"]
+    cmd += ["-i", str(source)]
+    if duration is not None:
+        cmd += ["-t", f"{duration:.2f}"]
+    cmd += ["-vn", "-ac", "1", "-ar", "16000", str(dest)]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
+def _cues_from_segments(segments, offset: float = 0.0) -> List[Cue]:
+    cues: List[Cue] = []
+    for segment in segments:  # generator: decoding happens as we iterate
+        text = (segment.text or "").strip()
+        if not text:
+            continue
+        words: List[WordTiming] = []
+        for word in getattr(segment, "words", None) or []:
+            cleaned = (word.word or "").strip()
+            if cleaned:
+                words.append((offset + float(word.start),
+                              offset + float(word.end), cleaned))
+        cues.append(Cue(start=offset + float(segment.start),
+                        end=offset + float(segment.end),
+                        text=text, words=words))
+    return cues
+
+
 def transcribe_audio(
     audio_or_video_path: Union[str, Path],
     model_size: str = "tiny",
@@ -629,30 +687,26 @@ def transcribe_audio(
     except ImportError as exc:
         raise CaptionsUnavailable(_INSTALL_NOTE) from exc
 
+    import shutil
+    import tempfile
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise CaptionsUnavailable(
+            "ffmpeg is not on PATH, so audio cannot be extracted for "
+            "transcription.")
     try:
         model = WhisperModel(model_size, device=device, compute_type=compute_type)
-        segments, _info = model.transcribe(
-            str(path),
-            language=language,
-            word_timestamps=True,
-            vad_filter=True,
-        )
-        cues: List[Cue] = []
-        for segment in segments:  # generator: decoding happens as we iterate
-            text = (segment.text or "").strip()
-            if not text:
-                continue
-            words: List[WordTiming] = []
-            for word in getattr(segment, "words", None) or []:
-                cleaned = (word.word or "").strip()
-                if cleaned:
-                    words.append((float(word.start), float(word.end), cleaned))
-            cues.append(Cue(
-                start=float(segment.start),
-                end=float(segment.end),
-                text=text,
-                words=words,
-            ))
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "audio.wav"
+            _extract_wav(ffmpeg, path, wav_path)
+            segments, _info = model.transcribe(
+                _wav_samples(wav_path),
+                language=language,
+                word_timestamps=True,
+                vad_filter=True,
+            )
+            cues = _cues_from_segments(segments)
     except CaptionsUnavailable:
         raise
     except Exception as exc:  # model download, decode errors, OOM, ...
@@ -716,26 +770,11 @@ def transcribe_windows(
     with tempfile.TemporaryDirectory() as tmp:
         for index, (start, end) in enumerate(merged):
             segment_path = Path(tmp) / f"window-{index}.wav"
-            subprocess.run(
-                [ffmpeg, "-y", "-v", "error", "-ss", f"{start:.2f}",
-                 "-i", str(path), "-t", f"{end - start:.2f}",
-                 "-vn", "-ac", "1", "-ar", "16000", str(segment_path)],
-                check=True, capture_output=True, text=True)
+            _extract_wav(ffmpeg, path, segment_path,
+                         start=start, duration=end - start)
             segments, _info = model.transcribe(
-                str(segment_path), language=language,
+                _wav_samples(segment_path), language=language,
                 word_timestamps=True, vad_filter=True)
-            for segment in segments:
-                text = (segment.text or "").strip()
-                if not text:
-                    continue
-                words = [
-                    (start + float(w.start), start + float(w.end),
-                     (w.word or "").strip())
-                    for w in (getattr(segment, "words", None) or [])
-                    if (w.word or "").strip()
-                ]
-                cues.append(Cue(
-                    start=start + float(segment.start),
-                    end=start + float(segment.end), text=text, words=words))
+            cues.extend(_cues_from_segments(segments, offset=start))
     cues.sort(key=lambda c: (c.start, c.end))
     return cues

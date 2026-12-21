@@ -269,10 +269,20 @@ class BuildAssTests(unittest.TestCase):
 
 class TranscribeTests(unittest.TestCase):
     def _temp_audio(self):
+        # A real 16 kHz mono WAV: transcribe_audio extracts samples via
+        # FFmpeg and hands faster-whisper an array (no PyAV decode path).
+        import struct
+        import wave
+
         handle = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-        handle.write(b"not really audio")
         handle.close()
         self.addCleanup(Path(handle.name).unlink)
+        with wave.open(handle.name, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(struct.pack("<" + "h" * 16000,
+                                        *([1000] * 16000)))
         return handle.name
 
     def test_missing_faster_whisper_raises_captions_unavailable(self):
@@ -299,9 +309,10 @@ class TranscribeTests(unittest.TestCase):
             def __init__(self, model_size, device=None, compute_type=None):
                 self.model_size = model_size
 
-            def transcribe(self, path, language=None, word_timestamps=False,
+            def transcribe(self, samples, language=None, word_timestamps=False,
                            vad_filter=False):
                 assert word_timestamps and vad_filter
+                assert len(samples) == 16000  # 1s of 16 kHz samples
                 return iter([segment, empty]), types.SimpleNamespace(language="en")
 
         fake = types.ModuleType("faster_whisper")
