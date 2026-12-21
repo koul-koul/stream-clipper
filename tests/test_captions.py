@@ -1,0 +1,247 @@
+"""Tests for src/captions.py — no network, no faster-whisper, no model downloads."""
+
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from src.captions import (
+    CaptionsUnavailable,
+    Cue,
+    build_ass,
+    escape_ass_text,
+    parse_srt,
+    parse_vtt,
+    slice_cues,
+    transcribe_audio,
+    write_srt,
+    write_vtt,
+)
+
+SRT_SAMPLE = """1
+00:00:01,000 --> 00:00:03,500
+Hello <i>world</i>, this is
+a multi-line cue.
+
+2
+00:01:02,250 --> 00:01:05,000
+Second cue!
+
+not-a-cue block without timestamps
+
+3
+00:02:00.000 --> 00:02:02.500
+Dot separator also works.
+"""
+
+VTT_SAMPLE = """WEBVTT - demo
+
+NOTE this block is a comment
+spanning two lines
+
+STYLE
+::cue { color: lime }
+
+cue-identifier-1
+00:01.000 --> 00:03.500 align:start position:0%
+<v Streamer>Hello &amp; welcome</v>
+to the stream
+
+01:02.250 --> 01:05.000
+Second &lt;cue&gt; here
+
+00:10.000 --> 00:12.000
+word<00:10.500> by<00:11.000> word
+"""
+
+
+class ParseSrtTests(unittest.TestCase):
+    def test_parses_timestamps_multiline_and_strips_tags(self):
+        cues = parse_srt(SRT_SAMPLE)
+        self.assertEqual(len(cues), 3)
+        self.assertEqual(cues[0].start, 1.0)
+        self.assertEqual(cues[0].end, 3.5)
+        self.assertEqual(cues[0].text, "Hello world, this is\na multi-line cue.")
+        self.assertEqual(cues[1].start, 62.25)
+        self.assertEqual(cues[2].start, 120.0)  # dot separator tolerated
+
+    def test_empty_and_garbage(self):
+        self.assertEqual(parse_srt(""), [])
+        self.assertEqual(parse_srt("hello\nworld"), [])
+
+
+class ParseVttTests(unittest.TestCase):
+    def test_parses_header_notes_settings_tags_and_entities(self):
+        cues = parse_vtt(VTT_SAMPLE)
+        self.assertEqual(len(cues), 3)
+        self.assertEqual(cues[0].start, 1.0)
+        self.assertEqual(cues[0].end, 3.5)
+        self.assertEqual(cues[0].text, "Hello & welcome\nto the stream")
+        # Cues come back sorted by start: 1s, 10s (word timings), 62s.
+        self.assertEqual(cues[2].text, "Second <cue> here")
+
+    def test_inline_timestamps_become_word_timings(self):
+        cues = parse_vtt(VTT_SAMPLE)
+        words = cues[1].words
+        self.assertEqual([w[2] for w in words], ["word", "by", "word"])
+        self.assertAlmostEqual(words[0][0], 10.0)
+        self.assertAlmostEqual(words[1][0], 10.5)
+        self.assertAlmostEqual(words[2][1], 12.0)
+
+
+class SliceCuesTests(unittest.TestCase):
+    def setUp(self):
+        self.cues = [
+            Cue(0.0, 5.0, "before"),
+            Cue(8.0, 12.0, "straddles start",
+                words=[(8.0, 9.0, "straddles"), (10.0, 11.0, "start")]),
+            Cue(15.0, 18.0, "inside"),
+            Cue(28.0, 35.0, "straddles end"),
+            Cue(40.0, 45.0, "after"),
+        ]
+
+    def test_retimes_clamps_and_drops_outside(self):
+        sliced = slice_cues(self.cues, clip_start=10.0, clip_end=30.0)
+        self.assertEqual([c.text for c in sliced],
+                         ["straddles start", "inside", "straddles end"])
+        self.assertEqual((sliced[0].start, sliced[0].end), (0.0, 2.0))   # clamped
+        self.assertEqual((sliced[1].start, sliced[1].end), (5.0, 8.0))   # re-timed
+        self.assertEqual((sliced[2].start, sliced[2].end), (18.0, 20.0))  # clamped
+
+    def test_words_retimed_clamped_and_dropped(self):
+        sliced = slice_cues(self.cues, clip_start=10.0, clip_end=30.0)
+        # "straddles" (8-9s) fell outside; "start" (10-11s) -> (0-1s).
+        self.assertEqual(sliced[0].words, [(0.0, 1.0, "start")])
+
+    def test_invalid_window_raises(self):
+        with self.assertRaises(ValueError):
+            slice_cues(self.cues, clip_start=10.0, clip_end=10.0)
+
+
+class RoundTripTests(unittest.TestCase):
+    def setUp(self):
+        self.cues = [
+            Cue(1.0, 3.5, "Hello world"),
+            # No <...> here: SRT parsing strips tags by design, so angle
+            # brackets cannot round-trip through SRT (VTT escapes them).
+            Cue(62.25, 65.0, "Multi\nline & more"),
+        ]
+
+    def test_srt_round_trip(self):
+        parsed = parse_srt(write_srt(self.cues))
+        self.assertEqual([(c.start, c.end, c.text) for c in parsed],
+                         [(c.start, c.end, c.text) for c in self.cues])
+
+    def test_vtt_round_trip(self):
+        text = write_vtt(self.cues)
+        self.assertTrue(text.startswith("WEBVTT"))
+        parsed = parse_vtt(text)
+        self.assertEqual([(c.start, c.end, c.text) for c in parsed],
+                         [(c.start, c.end, c.text) for c in self.cues])
+        # VTT escapes angle brackets, so they survive the round trip.
+        angled = parse_vtt(write_vtt([Cue(0.0, 1.0, "a < b & c > d")]))
+        self.assertEqual(angled[0].text, "a < b & c > d")
+
+
+class BuildAssTests(unittest.TestCase):
+    def test_karaoke_tags_from_word_timings(self):
+        cue = Cue(1.0, 3.0, "hello brave world",
+                  words=[(1.0, 1.5, "hello"), (1.6, 2.2, "brave"),
+                         (2.3, 3.0, "world")])
+        ass = build_ass([cue], style="bold")
+        self.assertIn("PlayResX: 1080", ass)
+        self.assertIn("PlayResY: 1920", ass)
+        self.assertIn("Style: Caption,", ass)
+        # \k spans run word-start -> next word-start (60cs, 70cs), last -> cue end (70cs)
+        self.assertIn("{\\k60}hello {\\k70}brave {\\k70}world", ass)
+        self.assertIn("Dialogue: 0,0:00:01.00,0:00:03.00,Caption,", ass)
+
+    def test_leading_silence_becomes_empty_karaoke_span(self):
+        cue = Cue(0.0, 2.0, "late word", words=[(0.5, 1.0, "late"),
+                                                (1.0, 2.0, "word")])
+        self.assertIn("{\\k50}{\\k50}late", build_ass([cue]))
+
+    def test_phrase_level_without_words_or_when_highlight_off(self):
+        plain = Cue(0.0, 2.0, "no word timings")
+        ass = build_ass([plain])
+        self.assertIn("CaptionPhrase", ass)
+        self.assertNotIn("\\k", ass)
+
+        with_words = Cue(0.0, 2.0, "has words", words=[(0.0, 2.0, "has")])
+        ass_off = build_ass([with_words], highlight_words=False)
+        self.assertNotIn("\\k", ass_off)
+
+    def test_styles_differ_and_bad_style_raises(self):
+        cue = Cue(0.0, 2.0, "hi")
+        bold = build_ass([cue], style="bold")
+        minimal = build_ass([cue], style="minimal")
+        self.assertNotEqual(bold, minimal)
+        # Bold is larger (68px @1080) than minimal (48px), both bottom-center (align 2).
+        self.assertIn("Arial,68,", bold)
+        self.assertIn("Arial,48,", minimal)
+        with self.assertRaises(ValueError):
+            build_ass([cue], style="fancy")
+
+    def test_escaping(self):
+        self.assertEqual(escape_ass_text("a{b}c\\d\ne"), "a\\{b\\}c\\\\d\\Ne")
+        cue = Cue(0.0, 2.0, "GG {no way} \\o/")
+        ass = build_ass([cue])
+        self.assertIn("GG \\{no way\\} \\\\o/", ass)
+
+    def test_empty_cues_still_valid_document(self):
+        ass = build_ass([])
+        self.assertIn("[Events]", ass)
+        self.assertNotIn("Dialogue:", ass)
+
+
+class TranscribeTests(unittest.TestCase):
+    def _temp_audio(self):
+        handle = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        handle.write(b"not really audio")
+        handle.close()
+        self.addCleanup(Path(handle.name).unlink)
+        return handle.name
+
+    def test_missing_faster_whisper_raises_captions_unavailable(self):
+        # Simulate the package being absent, whatever the host has installed.
+        with mock.patch.dict(sys.modules, {"faster_whisper": None}):
+            with self.assertRaises(CaptionsUnavailable) as ctx:
+                transcribe_audio(self._temp_audio())
+        message = str(ctx.exception)
+        self.assertIn("pip install faster-whisper", message)
+        self.assertIn("75 MB", message)
+
+    def test_missing_file_raises_before_dependency_check(self):
+        with self.assertRaises(FileNotFoundError):
+            transcribe_audio("/nonexistent/definitely-not-here.mp4")
+
+    def test_fake_whisper_module_produces_cues_with_words(self):
+        word = types.SimpleNamespace(start=1.0, end=1.4, word=" hello")
+        word2 = types.SimpleNamespace(start=1.5, end=2.0, word=" world")
+        segment = types.SimpleNamespace(
+            start=1.0, end=2.0, text=" hello world ", words=[word, word2])
+        empty = types.SimpleNamespace(start=3.0, end=3.5, text="  ", words=[])
+
+        class FakeModel:
+            def __init__(self, model_size, device=None, compute_type=None):
+                self.model_size = model_size
+
+            def transcribe(self, path, language=None, word_timestamps=False,
+                           vad_filter=False):
+                assert word_timestamps and vad_filter
+                return iter([segment, empty]), types.SimpleNamespace(language="en")
+
+        fake = types.ModuleType("faster_whisper")
+        fake.WhisperModel = FakeModel
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake}):
+            cues = transcribe_audio(self._temp_audio(), model_size="tiny")
+        self.assertEqual(len(cues), 1)  # empty segment skipped
+        self.assertEqual(cues[0].text, "hello world")
+        self.assertEqual(cues[0].words,
+                         [(1.0, 1.4, "hello"), (1.5, 2.0, "world")])
+
+
+if __name__ == "__main__":
+    unittest.main()

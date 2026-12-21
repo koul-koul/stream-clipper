@@ -27,6 +27,10 @@ class SpikeWindow:
     multiplier: float
     message_count: int
     sample_messages: List[str]
+    # What evidence produced this window: "chat" (chat-velocity spike) or
+    # "audio" (audio-energy peak fallback). Audio windows must never be
+    # presented as chat spikes.
+    source: str = "chat"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

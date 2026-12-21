@@ -8,6 +8,13 @@ from typing import List, Dict, Any
 
 from .detect_spikes import SpikeWindow
 
+try:
+    from .captions import build_ass, slice_cues, write_srt, write_vtt
+    from .motion import build_motion_ass, merge_ass, progress_bar_filter, punch_in_filter
+except ImportError:  # captions/motion optional at import time
+    build_ass = slice_cues = write_srt = write_vtt = None  # type: ignore
+    build_motion_ass = merge_ass = progress_bar_filter = punch_in_filter = None  # type: ignore
+
 
 def require_binary(name: str) -> str:
     found = shutil.which(name)
@@ -40,6 +47,8 @@ def cut_vertical_reel(
     mode: str = "blur",
     width: int = 1080,
     height: int = 1920,
+    extra_filters: list | None = None,
+    ass_path: Path | None = None,
 ) -> Path:
     """Cut [start, end] from video_path and encode a 9:16 H.264/AAC Instagram Reel."""
     ffmpeg = require_binary("ffmpeg")
@@ -60,6 +69,16 @@ def cut_vertical_reel(
             f"[fg]scale={width}:-2:force_original_aspect_ratio=decrease[fg_scaled];"
             f"[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1"
         )
+
+    # Motion/caption chain after layout: punch-in -> progress -> ASS burn-in.
+    chain = [vf]
+    for frag in (extra_filters or []):
+        if frag:
+            chain.append(frag)
+    if ass_path is not None:
+        escaped = str(ass_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        chain.append(f"subtitles='{escaped}'")
+    vf = ",".join(chain)
 
     cmd = [
         ffmpeg,
@@ -98,24 +117,76 @@ def build_review_queue(
     output_dir: Path,
     mode: str = "blur",
     default_hashtags: str = "#clips #highlights",
+    fused_by_id: Dict[str, Dict[str, Any]] | None = None,
+    caption_cues: list | None = None,
+    captions_status: str = "none",
+    caption_style: str = "bold",
+    motion: str = "subtle",
 ) -> Path:
-    """Cut all detected spike windows into vertical Reels and write clips/queue.json."""
+    """Cut all detected spike windows into vertical Reels and write clips/queue.json.
+
+    Optional integration (web UI): fused_by_id carries fusion tier/signals/
+    scores per window id; caption_cues are full-VOD speech cues sliced per
+    clip and burned in with word highlighting, plus .srt/.vtt sidecars;
+    motion is off|subtle|bold (hook card, spike badge, progress bar,
+    punch-in zoom). Defaults keep plain CLI behaviour.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     queue: List[Dict[str, Any]] = []
 
     for window in windows:
         out_file = output_dir / f"{window.id}.mp4"
+        fused = (fused_by_id or {}).get(window.id, {})
+        duration = max(1.0, window.clip_end - window.clip_start)
+        peak_offset = max(0.0, window.peak_time - window.clip_start)
+        extra_filters: list = []
+        ass_docs: list = []
+        clip_cues: list = []
+        if caption_cues and slice_cues is not None:
+            clip_cues = slice_cues(caption_cues, window.clip_start, window.clip_end)
+            if clip_cues:
+                ass_docs.append(build_ass(clip_cues, style=caption_style))
+        if motion in ("subtle", "bold") and build_motion_ass is not None:
+            label = fused.get("priority_label") or (
+                "Volume spike" if getattr(window, "source", "chat") == "audio" else "Chat spike")
+            ass_docs.append(build_motion_ass(
+                peak_offset, duration,
+                spike_label=f"{window.multiplier}x {label.lower()}!",
+                intensity=motion, spike_score=window.multiplier))
+            for frag in (punch_in_filter(peak_offset, duration, 1080, 1920, motion),
+                         progress_bar_filter(duration, 1080, 1920, motion)):
+                if frag:
+                    extra_filters.append(frag)
+        ass_path = None
+        if ass_docs:
+            ass_path = output_dir / f"{window.id}.ass"
+            ass_path.write_text(merge_ass(*ass_docs), encoding="utf-8")
         cut_vertical_reel(
             video_path=video_path,
             output_path=out_file,
             start=window.clip_start,
             end=window.clip_end,
             mode=mode,
+            extra_filters=extra_filters,
+            ass_path=ass_path,
         )
-        caption = (
-            f"Hype moment at {int(window.peak_time // 60)}:{int(window.peak_time % 60):02d} "
-            f"({window.multiplier}x chat spike!) {default_hashtags}"
-        ).strip()
+        srt_name = vtt_name = None
+        if clip_cues:
+            srt_name = f"{window.id}.srt"; vtt_name = f"{window.id}.vtt"
+            (output_dir / srt_name).write_text(write_srt(clip_cues), encoding="utf-8")
+            (output_dir / vtt_name).write_text(write_vtt(clip_cues), encoding="utf-8")
+        timestamp = f"{int(window.peak_time // 60)}:{int(window.peak_time % 60):02d}"
+        if getattr(window, "source", "chat") == "audio":
+            # Audio-energy fallback: never claim a chat spike we didn't measure.
+            caption = (
+                f"Hype moment at {timestamp} "
+                f"(audio peak, {window.multiplier}x median volume) {default_hashtags}"
+            ).strip()
+        else:
+            caption = (
+                f"Hype moment at {timestamp} "
+                f"({window.multiplier}x chat spike!) {default_hashtags}"
+            ).strip()
         queue.append(
             {
                 **window.to_dict(),
@@ -124,6 +195,15 @@ def build_review_queue(
                 "filename": out_file.name,
                 "caption": caption,
                 "status": "pending_review",
+                **{k: fused[k] for k in
+                   ("signals", "tier", "priority_label", "chat_score",
+                    "volume_score", "combined_score", "audio_peak_time")
+                   if k in fused},
+                "source": fused.get("source", getattr(window, "source", "chat")),
+                "captions_status": captions_status if clip_cues else "none",
+                "srt_filename": srt_name,
+                "vtt_filename": vtt_name,
+                "motion": motion,
             }
         )
 
