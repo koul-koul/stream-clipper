@@ -1,4 +1,36 @@
-# Stream Clipper — Chat-Spike Reel Cutter & Instagram Graph API Publisher
+# Stream Clipper
+
+**Turn long streams into watchable Instagram Reels — automatically.**
+
+Paste a Twitch or YouTube VOD link. Stream Clipper reads the chat replay,
+listens for volume spikes, transcribes the promising moments, and
+retention-scores every candidate on what is actually said — then cuts
+vertical 9:16 clips with topic-aware boundaries (never mid-sentence,
+never trailing off-topic) and word-by-word yellow karaoke captions.
+
+- **Signal priority:** 1) chat + volume spike together, 2) chat spike
+  only, 3) volume spike only — with a retention quality bar that can
+  veto every tier, so loud-but-empty moments never become clips.
+- **Proven live:** clips produced by this pipeline are published on
+  Instagram at [@streamclips183](https://www.instagram.com/streamclips183).
+- **164 automated tests**, dark/minimal local web UI, no build step.
+
+> Only clip streams you own or have explicit creator permission to
+> repost (e.g. official creator clipping programs).
+
+## How it works
+
+```
+VOD link (Twitch / YouTube / yt-dlp sites)
+  -> chat replay fetch (Twitch GraphQL / YouTube live-chat) + audio analysis
+  -> candidate pool: chat spikes, volume peaks, transcript story moments
+  -> transcription of candidate windows only (platform captions or local Whisper)
+  -> retention scoring 0-100 (hook, speech, story, chat, volume) + quality bar
+  -> topic-context window refinement (setup -> payoff, off-topic trimmed)
+  -> FFmpeg cut to 1080x1920, karaoke captions + motion graphics burned in
+  -> review queue with scores, reasons, hooks and ready-to-post captions
+```
+
 
 Detects hype moments in timestamped stream chat logs, retention-scores candidate moments, cuts variable-length (roughly 15-45s) vertical **9:16** (`1080×1920`) Instagram Reels with FFmpeg, builds a review queue (`clips/queue.json`), and publishes approved clips through the **official Instagram Graph API** (never raw passwords).
 
@@ -56,7 +88,7 @@ scores. It binds to `127.0.0.1` only — a local tool with no login, so don't
 expose it to your network. You still need **FFmpeg** (with `ffprobe`, ideally
 built with libass for subtitle burn-in) on your PATH.
 
-<!-- Screenshot: run the demo in the Web UI and add a screenshot here. -->
+<!-- Screenshot: add a Web UI screenshot here (docs/screenshot.png). -->
 
 ### Retention-first selection (v2)
 
@@ -77,11 +109,17 @@ hold an Instagram viewer's attention. Selection now works differently:
   **quality bar vetoes every tier**.
 - **Music-only / low-speech peaks are rejected** however loud they are,
   as are repetition loops and production/meta talk.
-- **Hook-first editing**: clips start at the setup sentence before the
-  peak and end at the payoff/sentence end, roughly 15-45s, with leading
-  and trailing dead air trimmed. The first ~2 seconds show a truthful
-  on-screen hook quote from the transcript; captions are large,
-  word-by-word, and inside the Instagram safe zone.
+- **Hook-first, topic-context editing**: the transcript is segmented
+  into sentence/topic units (discourse markers, pauses, keyword shift,
+  sentence completion). Clips start where the topic/setup begins — a
+  complete sentence start, never mid-sentence — include enough context
+  for a cold viewer to follow, and end when that topic/sentence
+  completes or pays off, trimming trailing off-topic drift even if chat
+  is still spiking. Context completeness/coherence is scored, and each
+  clip carries a topic label plus a context reason. Roughly 15-45s,
+  dead air trimmed. The first ~2 seconds show a truthful on-screen
+  hook quote from the transcript; captions are large, word-by-word,
+  and inside the Instagram safe zone.
 - **Explainability**: each clip shows its retention score, breakdown
   (chat / volume / speech / hook / story) and why it was picked.
   Rejected moments are listed with why they fell short and are not cut.
@@ -97,8 +135,14 @@ hold an Instagram viewer's attention. Selection now works differently:
 
 ### Subtitles and motion graphics
 
-- **Subtitles** are burned into each clip, timed to speech, with word-by-word
-  highlighting, plus `.srt`/`.vtt` sidecars per clip. `Auto` uses platform
+- **Subtitles** are burned into each clip, timed to speech, with
+  **word-by-word karaoke highlighting**: the currently-spoken word is
+  highlighted (yellow `#FFD700` by default) via ASS `\k` timing, built
+  into the pipeline. In the web UI settings you can turn the karaoke
+  highlight off or change its colour (presets or any hex colour);
+  settings fields are `caption_highlight` (default `true`) and
+  `caption_highlight_colour` (default `"#FFD700"`). Plus `.srt`/`.vtt`
+  sidecars per clip. `Auto` uses platform
   caption tracks downloaded with the VOD when available. `Whisper` transcribes
   locally with the optional [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
   (`pip install faster-whisper`; first use downloads a model — tiny ≈75 MB,
@@ -149,9 +193,22 @@ the CLI with `--live`.
 
 ## Tests
 
+164 tests covering platform detection, chat/volume fusion, retention
+scoring, topic-context boundaries, karaoke caption timing, selection
+fairness, and the web API lifecycle:
+
 ```powershell
 python -m unittest discover -s tests
 ```
+
+## Honest limits
+
+- Local tool: binds to `127.0.0.1`, no login, jobs are in-memory.
+  Not a hosted multi-user service.
+- Retention scoring is heuristic (transcript/chat/volume signals),
+  not an LLM judge; Whisper captions can mis-hear names and slang.
+- Full VOD download first, so multi-hour streams take time and disk.
+- Publishing from the UI is dry-run only (see below).
 
 ## Connecting the Official Instagram Graph API (Manual Account Setup)
 
