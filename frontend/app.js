@@ -6,9 +6,15 @@
      POST /api/jobs                        {type, url?, settings}
      GET  /api/jobs/<id>                   (polled ~1.5s)
      POST /api/jobs/<id>/publish-dry-run   {clip_id}   (dry-run only, ever)
+   Redesign notes: phone-frame clip feed with tap/hover play + mute + seek,
+   Atropos-style pointer tilt (hand-rolled, desktop pointer only),
+   muted EvilCharts-style dual chart. API/settings contract unchanged.
 */
 
 const $ = (id) => document.getElementById(id);
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const finePointer = window.matchMedia("(hover: hover) and (pointer: fine)");
+const scrollBehavior = () => (reducedMotion.matches ? "auto" : "smooth");
 
 const els = {
   health: $("health"),
@@ -24,6 +30,7 @@ const els = {
   progressCard: $("progress-card"),
   progressHeading: $("progress-heading"),
   progressDemoTag: $("progress-demo-tag"),
+  progressFill: $("progress-fill"),
   steps: $("steps"),
   stageMessage: $("stage-message"),
   jobError: $("job-error"),
@@ -31,6 +38,7 @@ const els = {
   retryBtn: $("retry-btn"),
   results: $("results"),
   resultsHeading: $("results-heading"),
+  resultsCount: $("results-count"),
   resultsDemoTag: $("results-demo-tag"),
   sourceBanner: $("source-banner"),
   emptyState: $("empty-state"),
@@ -52,7 +60,7 @@ const state = {
   platformAbort: null,
   detectedPlatform: null,
   currentJobId: null,
-  lastRequest: null, // {type, url} for retry
+  lastRequest: null,
   pollTimer: null,
   pollFailures: 0,
   running: false,
@@ -224,20 +232,29 @@ function readSettings() {
 
 function updateSettingsSummary() {
   const s = readSettings();
-  els.settingsSummary.textContent =
-    `${s.before}s before · ${s.after}s after · ${s.multiplier}× spike · ` +
-    `${s.mode === "blur" ? "blur fill" : "centre crop"} · up to ${s.top} clips · ${s.max_height}p · ` +
-    `subtitles ${s.captions} · motion ${s.motion}`;
+  const chips = [
+    `${s.before}s before · ${s.after}s after`,
+    `${s.multiplier}× spike`,
+    s.mode === "blur" ? "Blur fill" : "Centre crop",
+    `Up to ${s.top} clips`,
+    `${s.max_height}p`,
+    `Subtitles ${s.captions}${s.captions === "off" ? "" : ` (${s.caption_style})`}`,
+    `Motion ${s.motion}`,
+    s.require_both_signals ? "Volume must match chat" : "Volume fills slots",
+  ];
+  els.settingsSummary.replaceChildren(
+    ...chips.map((text) => el("span", "sum-chip", text)));
 }
 
 /* ---------- job lifecycle ---------- */
 
 const STEP_ORDER = ["download", "detect", "cut", "done"];
+const STEP_PROGRESS = { download: 18, detect: 48, cut: 78, done: 100 };
 
 function stageToStep(job) {
   if (job.status === "done") return "done";
   const text = `${job.stage || ""} ${job.message || ""}`.toLowerCase();
-  if (/cut|render|encod|clip|reel|export/.test(text)) return "cut";
+  if (/cut|render|encod|clip|reel|export|caption/.test(text)) return "cut";
   if (/detect|spike|chat|audio|peak|analy|scan/.test(text)) return "detect";
   if (/download|fetch|queue|start|prepar/.test(text)) return "download";
   return job.status === "queued" ? "download" : "detect";
@@ -263,6 +280,9 @@ function renderProgress(job) {
     else li.removeAttribute("aria-current");
   });
 
+  if (els.progressFill) {
+    els.progressFill.style.width = `${STEP_PROGRESS[activeStep] || 8}%`;
+  }
   els.progressCard.classList.toggle(
     "is-running", job.status === "queued" || job.status === "running");
 
@@ -346,7 +366,7 @@ async function startJob(request) {
     status: "queued", stage: "", message: "Starting…",
     is_demo: request.type === "demo", type: request.type, platform: null,
   });
-  els.progressCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  els.progressCard.scrollIntoView({ behavior: scrollBehavior(), block: "nearest" });
 
   try {
     const body = { type: request.type, settings: readSettings() };
@@ -401,6 +421,11 @@ function renderResults(job) {
 
   els.results.hidden = false;
   els.resultsDemoTag.hidden = !isDemo;
+  if (els.resultsCount) {
+    els.resultsCount.textContent = clips.length
+      ? `${clips.length} clip${clips.length === 1 ? "" : "s"} · ranked chat + volume first, then chat, then volume`
+      : "";
+  }
 
   const banner = sourceBannerText(job);
   els.sourceBanner.dataset.source = job.source || "";
@@ -424,11 +449,26 @@ function renderResults(job) {
   els.resultsHeading.focus({ preventScroll: false });
 }
 
-/* EvilCharts-style gradient area chart, hand-built as inline SVG. */
+/* Muted dual-series chart, hand-built SVG (EvilCharts technique, restrained). */
+function smoothPath(pts) {
+  if (pts.length < 3) {
+    return pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  }
+  let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const c1x = p1[0] + (p2[0] - p0[0]) / 6, c1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const c2x = p2[0] - (p3[0] - p1[0]) / 6, c2y = p2[1] - (p3[1] - p1[1]) / 6;
+    d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  }
+  return d;
+}
+
 function renderChart(timeline, spikes, source, audioTimeline) {
   const NS = "http://www.w3.org/2000/svg";
-  const width = 960, height = 260;
-  const pad = { top: 26, right: 16, bottom: 34, left: 44 };
+  const width = 960, height = 270;
+  const pad = { top: 30, right: 16, bottom: 34, left: 44 };
   const innerW = width - pad.left - pad.right;
   const innerH = height - pad.top - pad.bottom;
 
@@ -448,17 +488,21 @@ function renderChart(timeline, spikes, source, audioTimeline) {
   svg.setAttribute("focusable", "false");
 
   const defs = document.createElementNS(NS, "defs");
-  const grad = document.createElementNS(NS, "linearGradient");
-  grad.setAttribute("id", "spike-gradient");
-  grad.setAttribute("x1", "0"); grad.setAttribute("y1", "0");
-  grad.setAttribute("x2", "0"); grad.setAttribute("y2", "1");
-  [["0%", "rgba(167,139,250,0.45)"], ["100%", "rgba(167,139,250,0.02)"]].forEach(([off, col]) => {
-    const stop = document.createElementNS(NS, "stop");
-    stop.setAttribute("offset", off);
-    stop.setAttribute("stop-color", col);
-    grad.appendChild(stop);
-  });
-  defs.appendChild(grad);
+  const makeGradient = (id, stops) => {
+    const grad = document.createElementNS(NS, "linearGradient");
+    grad.setAttribute("id", id);
+    grad.setAttribute("x1", "0"); grad.setAttribute("y1", "0");
+    grad.setAttribute("x2", "0"); grad.setAttribute("y2", "1");
+    stops.forEach(([off, col]) => {
+      const stop = document.createElementNS(NS, "stop");
+      stop.setAttribute("offset", off);
+      stop.setAttribute("stop-color", col);
+      grad.appendChild(stop);
+    });
+    defs.appendChild(grad);
+  };
+  makeGradient("spike-gradient", [["0%", "rgba(139,124,246,0.28)"], ["100%", "rgba(139,124,246,0.01)"]]);
+  makeGradient("volume-gradient", [["0%", "rgba(201,154,74,0.18)"], ["100%", "rgba(201,154,74,0.01)"]]);
   svg.appendChild(defs);
 
   const svgEl = (tag, attrs, text) => {
@@ -469,7 +513,6 @@ function renderChart(timeline, spikes, source, audioTimeline) {
     return node;
   };
 
-  // Horizontal gridlines + y labels (0, half, max)
   [0, 0.5, 1].forEach((frac) => {
     const value = cMax * frac;
     svgEl("line", { x1: pad.left, x2: width - pad.right, y1: y(value), y2: y(value),
@@ -478,45 +521,43 @@ function renderChart(timeline, spikes, source, audioTimeline) {
                     class: "chart-axis-label" }, String(Math.round(value)));
   });
 
-  // Area + line
-  const linePath = points.map((p, i) =>
-    `${i === 0 ? "M" : "L"}${x(p.t).toFixed(1)},${y(p.count).toFixed(1)}`).join(" ");
-  svgEl("path", { d: `${linePath} L${x(tMax).toFixed(1)},${y(0)} L${x(tMin).toFixed(1)},${y(0)} Z`,
+  const chatPts = points.map((p) => [x(p.t), y(p.count)]);
+  const chatPath = smoothPath(chatPts);
+  svgEl("path", { d: `${chatPath} L${x(tMax).toFixed(1)},${y(0)} L${x(tMin).toFixed(1)},${y(0)} Z`,
                   class: "chart-area" });
-  svgEl("path", { d: linePath, class: "chart-line" });
+  svgEl("path", { d: chatPath, class: "chart-line" });
 
-  // Volume series (amber), normalised to its own dB range, same time axis.
   const audioPoints = (audioTimeline || [])
     .map((p) => ({ t: Number(p.t) || 0, db: Number(p.db) }))
     .filter((p) => Number.isFinite(p.db) && p.t >= tMin && p.t <= tMax)
     .sort((a, b) => a.t - b.t);
-  if (audioPoints.length > 1 && source !== "audio") {
+  const hasAudio = audioPoints.length > 1 && source !== "audio";
+  if (hasAudio) {
     const dbMin = Math.min(...audioPoints.map((p) => p.db));
     const dbMax = Math.max(...audioPoints.map((p) => p.db), dbMin + 1);
     const yDb = (db) => pad.top + innerH - ((db - dbMin) / (dbMax - dbMin)) * innerH;
-    const audioPath = audioPoints.map((p, i) =>
-      `${i === 0 ? "M" : "L"}${x(p.t).toFixed(1)},${yDb(p.db).toFixed(1)}`).join(" ");
+    const audioPath = smoothPath(audioPoints.map((p) => [x(p.t), yDb(p.db)]));
+    svgEl("path", { d: `${audioPath} L${x(audioPoints[audioPoints.length - 1].t).toFixed(1)},${y(0)} L${x(audioPoints[0].t).toFixed(1)},${y(0)} Z`,
+                    class: "chart-area-audio" });
     svgEl("path", { d: audioPath, class: "chart-line-audio", fill: "none" });
   }
 
-  // Peak markers
   const peakTimes = [];
   spikes.forEach((spike) => {
     const t = Number(spike.peak_time);
     if (!Number.isFinite(t) || t < tMin || t > tMax) return;
     peakTimes.push(t);
-    // Nearest timeline value for marker height
     let nearest = points[0];
     points.forEach((p) => {
       if (Math.abs(p.t - t) < Math.abs(nearest.t - t)) nearest = p;
     });
     svgEl("line", { x1: x(t), x2: x(t), y1: pad.top - 6, y2: y(0), class: "chart-peak-line" });
-    svgEl("circle", { cx: x(t), cy: y(nearest.count), r: 5, class: "chart-peak-dot" });
-    svgEl("text", { x: x(t), y: pad.top - 12, "text-anchor": "middle",
+    const dot = svgEl("circle", { cx: x(t), cy: y(nearest.count), r: 5, class: "chart-peak-dot" });
+    if (spike.tier) dot.dataset.tier = String(spike.tier);
+    svgEl("text", { x: x(t), y: pad.top - 13, "text-anchor": "middle",
                     class: "chart-peak-label" }, fmtTime(t));
   });
 
-  // X axis time labels (5 ticks)
   for (let i = 0; i <= 4; i += 1) {
     const t = tMin + ((tMax - tMin) * i) / 4;
     svgEl("text", { x: x(t), y: height - 10,
@@ -527,9 +568,21 @@ function renderChart(timeline, spikes, source, audioTimeline) {
   els.chart.replaceChildren(svg);
 
   const unit = source === "audio" ? "audio level" : "messages";
-  els.chartLegend.textContent = source === "audio"
-    ? `${unit} over time · ${spikes.length} peak${spikes.length === 1 ? "" : "s"} marked`
-    : `Chat messages (violet) and volume (amber) over time · ${spikes.length} peak${spikes.length === 1 ? "" : "s"} marked, ranked chat+volume, then chat, then volume`;
+  const peakText = `${spikes.length} peak${spikes.length === 1 ? "" : "s"} marked`;
+  const legendItem = (swatchClass, label) => {
+    const item = el("span", "legend-item");
+    item.append(el("span", `legend-swatch ${swatchClass}`), document.createTextNode(label));
+    return item;
+  };
+  if (source === "audio") {
+    els.chartLegend.replaceChildren(
+      legendItem("legend-volume", "Audio level"), el("span", null, peakText));
+  } else {
+    const items = [legendItem("legend-chat", "Chat messages")];
+    if (hasAudio) items.push(legendItem("legend-volume", "Volume"));
+    items.push(legendItem("legend-peak", peakText));
+    els.chartLegend.replaceChildren(...items);
+  }
   els.chart.setAttribute("aria-label",
     `Timeline of ${unit} from ${fmtTime(tMin)} to ${fmtTime(tMax)}, ` +
     `peaking at ${Math.round(cMax)}. ` +
@@ -539,7 +592,6 @@ function renderChart(timeline, spikes, source, audioTimeline) {
     " Full data is in the table below the chart.");
   els.chartTableCountHead.textContent = source === "audio" ? "Audio level" : "Messages";
 
-  // Accessible table alternative (sampled if very long, peaks always kept)
   const peakSet = new Set(peakTimes.map((t) => Math.round(t)));
   const stride = Math.max(1, Math.ceil(points.length / 120));
   const rows = points.filter((p, i) =>
@@ -564,6 +616,12 @@ function statusTone(status) {
   return "";
 }
 
+function captionsLabel(clip) {
+  return clip.captions_status === "platform" ? "Platform captions burned in"
+    : clip.captions_status === "whisper" ? "Whisper transcription burned in"
+    : "No captions available";
+}
+
 function sampleMessagesFor(clip, spikes) {
   if (Array.isArray(clip.sample_messages) && clip.sample_messages.length) {
     return clip.sample_messages;
@@ -574,25 +632,174 @@ function sampleMessagesFor(clip, spikes) {
   return match && Array.isArray(match.sample_messages) ? match.sample_messages : [];
 }
 
+const TIER_DEFAULTS = { 1: "Chat + volume", 2: "Chat only", 3: "Volume only" };
+
+function svgIcon(paths, size) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", String(size || 20));
+  svg.setAttribute("height", String(size || 20));
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  paths.forEach((d) => {
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("d", d);
+    svg.appendChild(path);
+  });
+  return svg;
+}
+
 function renderClipCard(clip, index, job, spikes) {
   const isAudio = (clip.source || job.source) === "audio";
   const card = el("article", "clip-card");
+  card.style.setProperty("--i", String(index));
 
+  /* Phone-frame media */
   const media = el("div", "clip-media");
+  const badges = el("div", "clip-badges");
+  const tier = Number(clip.tier) || null;
+  const tierBadge = tier
+    ? el("span", `tier-chip tier-${tier}`,
+        `Tier ${tier} · ${clip.priority_label || TIER_DEFAULTS[tier] || ""}`.trim())
+    : el("span", `tier-chip ${isAudio ? "tier-audio" : "tier-2"}`,
+        isAudio ? "Audio peak" : "Chat spike");
+  badges.appendChild(tierBadge);
+  const scoreText = clip.combined_score != null
+    ? `Score ${Number(clip.combined_score).toFixed(2)}`
+    : `${fmtMultiplier(clip.multiplier)} spike`;
+  badges.appendChild(el("span", "score-chip", scoreText));
+
   if (clip.video_url) {
     const video = document.createElement("video");
-    video.controls = true;
     video.preload = "metadata";
     video.playsInline = true;
+    video.muted = true;
     video.src = clip.video_url;
     video.setAttribute("aria-label",
       `Clip ${index + 1} preview, peak at ${fmtTime(clip.peak_time)}`);
     media.appendChild(video);
+    media.append(el("span", "clip-shade-top"), el("span", "clip-shade"), badges);
+
+    const overlay = el("div", "clip-overlay-meta");
+    overlay.append(
+      el("span", "ov-title", `Clip ${index + 1}`),
+      el("span", "ov-sub",
+        `Peak ${fmtTime(clip.peak_time)} · ${fmtTime(clip.clip_start)}–${fmtTime(clip.clip_end)}`));
+    media.appendChild(overlay);
+
+    const playBtn = el("button", "play-btn");
+    playBtn.type = "button";
+    playBtn.setAttribute("aria-label", `Play clip ${index + 1}`);
+    const playIcon = svgIcon(["M7 4.5v15l13-7.5z"], 22);
+    playIcon.setAttribute("fill", "currentColor");
+    playIcon.setAttribute("stroke", "none");
+    playBtn.appendChild(playIcon);
+    media.appendChild(playBtn);
+
+    const muteBtn = el("button", "mute-btn");
+    muteBtn.type = "button";
+    muteBtn.setAttribute("aria-label", `Unmute clip ${index + 1}`);
+    muteBtn.setAttribute("aria-pressed", "true");
+    const mutedIcon = svgIcon(
+      ["M11 5 6 9H3v6h3l5 4z", "m16 9 5 6", "m21 9-5 6"], 17);
+    const soundIcon = svgIcon(
+      ["M11 5 6 9H3v6h3l5 4z", "M15.5 8.5a5 5 0 0 1 0 7", "M18.5 5.5a9.4 9.4 0 0 1 0 13"], 17);
+    muteBtn.appendChild(mutedIcon);
+    media.appendChild(muteBtn);
+
+    const seek = el("input", "clip-seek");
+    seek.type = "range";
+    seek.min = "0"; seek.max = "1000"; seek.value = "0"; seek.step = "1";
+    seek.setAttribute("aria-label", `Seek clip ${index + 1}`);
+    media.appendChild(seek);
+
+    let userMuted = true;
+    let hoverPlaying = false;
+
+    const syncMute = () => {
+      muteBtn.replaceChildren(video.muted ? mutedIcon : soundIcon);
+      muteBtn.setAttribute("aria-label",
+        `${video.muted ? "Unmute" : "Mute"} clip ${index + 1}`);
+      muteBtn.setAttribute("aria-pressed", String(video.muted));
+    };
+    const pauseOthers = () => {
+      document.querySelectorAll(".clip-media video").forEach((other) => {
+        if (other !== video && !other.paused) other.pause();
+      });
+    };
+    const play = () => {
+      pauseOthers();
+      const promise = video.play();
+      if (promise) promise.catch(() => { /* autoplay refusal: stay paused */ });
+    };
+
+    playBtn.addEventListener("click", () => {
+      if (video.paused) {
+        video.muted = userMuted;
+        syncMute();
+        play();
+      } else {
+        video.pause();
+      }
+    });
+    video.addEventListener("click", () => {
+      if (video.paused) { video.muted = userMuted; syncMute(); play(); }
+      else video.pause();
+    });
+    muteBtn.addEventListener("click", () => {
+      userMuted = !video.muted;
+      video.muted = userMuted;
+      syncMute();
+    });
+    video.addEventListener("play", () => {
+      media.classList.add("is-playing");
+      playBtn.setAttribute("aria-label", `Pause clip ${index + 1}`);
+    });
+    const onPause = () => {
+      media.classList.remove("is-playing");
+      playBtn.setAttribute("aria-label", `Play clip ${index + 1}`);
+    };
+    video.addEventListener("pause", onPause);
+    video.addEventListener("ended", onPause);
+    video.addEventListener("timeupdate", () => {
+      if (video.duration > 0 && document.activeElement !== seek) {
+        seek.value = String(Math.round((video.currentTime / video.duration) * 1000));
+      }
+    });
+    seek.addEventListener("input", () => {
+      if (video.duration > 0) {
+        video.currentTime = (Number(seek.value) / 1000) * video.duration;
+      }
+    });
+
+    /* Hover preview: muted, desktop pointer only, never fights a manual play */
+    media.addEventListener("mouseenter", () => {
+      if (!finePointer.matches || reducedMotion.matches || !video.paused) return;
+      hoverPlaying = true;
+      video.muted = true;
+      syncMute();
+      play();
+    });
+    media.addEventListener("mouseleave", () => {
+      if (!hoverPlaying) return;
+      hoverPlaying = false;
+      video.pause();
+      video.muted = userMuted;
+      syncMute();
+    });
+    playBtn.addEventListener("click", () => { hoverPlaying = false; });
   } else {
     media.appendChild(el("div", "clip-media-empty", "No video file for this clip yet."));
+    media.appendChild(badges);
   }
   card.appendChild(media);
 
+  /* Body: clean metadata */
   const body = el("div", "clip-body");
   const title = el("h3", "clip-title", `Clip ${index + 1} · peak ${fmtTime(clip.peak_time)}`);
   if (clip.status) {
@@ -604,26 +811,23 @@ function renderClipCard(clip, index, job, spikes) {
   body.appendChild(title);
 
   const meta = el("dl", "clip-meta");
-  const addMeta = (term, value) => {
-    const wrap = el("div");
+  const addMeta = (term, value, className) => {
+    const wrap = el("div", className || null);
     wrap.append(el("dt", null, term), el("dd", null, value));
     meta.appendChild(wrap);
   };
-  addMeta("Clip window", `${fmtTime(clip.clip_start)} – ${fmtTime(clip.clip_end)}`);
-  if (clip.tier) addMeta("Priority", `Tier ${clip.tier} · ${clip.priority_label || ""}`);
-  if (Array.isArray(clip.signals)) addMeta("Signals", clip.signals.join(" + "));
-  if (clip.combined_score != null) addMeta("Combined score", Number(clip.combined_score).toFixed(2));
+  addMeta("Window", `${fmtTime(clip.clip_start)} – ${fmtTime(clip.clip_end)}`);
+  if (clip.tier) addMeta("Priority", `Tier ${clip.tier} · ${clip.priority_label || TIER_DEFAULTS[tier] || ""}`.trim());
+  if (Array.isArray(clip.signals) && clip.signals.length) addMeta("Signals", clip.signals.join(" + "));
+  if (clip.combined_score != null) addMeta("Score", Number(clip.combined_score).toFixed(2));
   addMeta("Spike", fmtMultiplier(clip.multiplier));
-  addMeta("Subtitles", clip.captions_status === "platform" ? "Platform captions burned in"
-    : clip.captions_status === "whisper" ? "Whisper transcription burned in"
-    : "No captions available");
+  addMeta("Subtitles", captionsLabel(clip));
   if (isAudio) {
     addMeta("Source", "Audio peak");
   } else {
-    addMeta("Messages at peak",
-      clip.message_count != null ? String(clip.message_count) : "—");
+    addMeta("Messages", clip.message_count != null ? String(clip.message_count) : "—");
   }
-  if (clip.filename) addMeta("File", clip.filename);
+  if (clip.filename) addMeta("File", clip.filename, "meta-file");
   body.appendChild(meta);
 
   const samples = sampleMessagesFor(clip, spikes).slice(0, 4);
@@ -643,12 +847,12 @@ function renderClipCard(clip, index, job, spikes) {
   if (clip.caption) body.appendChild(el("p", "clip-caption", clip.caption));
 
   const actions = el("div", "clip-actions");
-  const dryRunBtn = el("button", "btn btn-secondary btn-small", "Publish dry-run");
+  const dryRunBtn = el("button", "btn btn-dry btn-small", "Publish dry-run");
   dryRunBtn.type = "button";
   actions.appendChild(dryRunBtn);
 
   if (clip.video_url) {
-    const download = el("a", "btn btn-secondary btn-small", "Download");
+    const download = el("a", "btn btn-ghost btn-small", "Download");
     download.href = clip.video_url;
     if (clip.filename) download.setAttribute("download", clip.filename);
     else download.setAttribute("download", "");
@@ -656,7 +860,7 @@ function renderClipCard(clip, index, job, spikes) {
   }
   [["srt_url", "Subtitles .srt"], ["vtt_url", "Subtitles .vtt"]].forEach(([key, label]) => {
     if (clip[key]) {
-      const a = el("a", "btn btn-secondary btn-small", label);
+      const a = el("a", "btn btn-ghost btn-small", label);
       a.href = clip[key]; a.setAttribute("download", "");
       actions.appendChild(a);
     }
@@ -696,6 +900,20 @@ function renderClipCard(clip, index, job, spikes) {
   });
 
   card.appendChild(body);
+
+  /* Atropos-style pointer tilt: max 4deg, fine pointer only,
+     disabled while the clip is playing so it never fights the controls. */
+  card.addEventListener("pointermove", (event) => {
+    if (!finePointer.matches || reducedMotion.matches) return;
+    if (media.classList.contains("is-playing")) return;
+    const rect = card.getBoundingClientRect();
+    const px = (event.clientX - rect.left) / rect.width - 0.5;
+    const py = (event.clientY - rect.top) / rect.height - 0.5;
+    card.style.transform =
+      `perspective(900px) rotateX(${(-py * 4).toFixed(2)}deg) rotateY(${(px * 4).toFixed(2)}deg)`;
+  });
+  card.addEventListener("pointerleave", () => { card.style.transform = ""; });
+
   return card;
 }
 
@@ -732,7 +950,6 @@ els.demoBtn.addEventListener("click", () => {
 
 els.retryBtn.addEventListener("click", () => {
   if (state.running) return;
-  // If we lost contact mid-job, re-check that job; otherwise re-run the request.
   if (state.currentJobId && state.pollFailures >= 5) {
     state.pollFailures = 0;
     els.jobError.hidden = true;
@@ -745,12 +962,16 @@ els.retryBtn.addEventListener("click", () => {
 
 els.emptySettingsBtn.addEventListener("click", () => {
   els.settingsPanel.open = true;
-  els.settingsPanel.scrollIntoView({ behavior: "smooth", block: "center" });
+  els.settingsPanel.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
   $("set-multiplier").focus({ preventScroll: true });
 });
 
-["set-before", "set-after", "set-multiplier", "set-min-msgs", "set-top", "set-max-height"]
-  .forEach((id) => $(id).addEventListener("input", updateSettingsSummary));
+["set-before", "set-after", "set-multiplier", "set-min-msgs", "set-top", "set-max-height",
+ "set-captions", "set-caption-style", "set-motion", "set-volume-sensitivity", "set-require-both"]
+  .forEach((id) => {
+    $(id).addEventListener("input", updateSettingsSummary);
+    $(id).addEventListener("change", updateSettingsSummary);
+  });
 document.querySelectorAll('input[name="mode"]')
   .forEach((input) => input.addEventListener("change", updateSettingsSummary));
 
