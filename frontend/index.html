@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<!--
+  Stream Clipper frontend — vanilla HTML/CSS/JS, no build step, no external assets.
+  Design-arsenal techniques re-implemented by hand (no code copied, nothing installed):
+  Impeccable / unslop taste pass · shadcn/BoardUI semantic tokens, one accent ·
+  Transitions.dev micro-interactions · EvilCharts chart technique, muted ·
+  Atropos-style pointer tilt (hand-rolled) · slow monochrome background drift.
+  Assets are served by the backend under /static/ (see src/webapp.py routing).
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0a0a0b">
+  <meta name="description" content="Paste a stream link and get 9:16 clips from the moments chat and volume spiked.">
+  <title>Stream Clipper — Turn streams into Reels</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to clip finder</a>
+
+  <header class="site-header">
+    <div class="wrap header-bar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+        </span>
+        <span class="brand-name">Stream&nbsp;Clipper</span>
+      </div>
+      <ul class="health" id="health" aria-label="Backend tool status">
+        <li data-tool="ffmpeg"><span class="dot" aria-hidden="true"></span>ffmpeg</li>
+        <li data-tool="yt_dlp"><span class="dot" aria-hidden="true"></span>yt-dlp</li>
+        <li data-tool="chat_downloader"><span class="dot" aria-hidden="true"></span>Twitch chat</li>
+      </ul>
+    </div>
+  </header>
+
+  <main class="wrap" id="main">
+    <!-- Hero composer -->
+    <section class="hero" aria-labelledby="composer-heading">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Chat + volume spike finder</p>
+        <h1 id="composer-heading">Turn streams<br>into <em class="accent-word">Reels.</em></h1>
+        <p class="hero-sub">
+          Paste a stream link. We find the moments chat exploded and the audio
+          peaked, then cut them into vertical clips ready to review.
+        </p>
+        <ul class="tier-legend" aria-label="How clips are ranked">
+          <li><span class="tier-chip tier-1">Tier 1</span> Chat + volume</li>
+          <li><span class="tier-chip tier-2">Tier 2</span> Chat only</li>
+          <li><span class="tier-chip tier-3">Tier 3</span> Volume only</li>
+        </ul>
+      </div>
+
+      <!-- Decorative phone frame (desktop only, pure CSS) -->
+      <div class="hero-phone" aria-hidden="true">
+        <div class="phone">
+          <span class="phone-notch"></span>
+          <span class="phone-badge">Tier 1 · Chat + volume</span>
+          <span class="phone-score">4.2× spike</span>
+          <span class="phone-play">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"/></svg>
+          </span>
+          <span class="phone-caption">the moment chat lost it</span>
+          <span class="phone-progress"><span></span></span>
+        </div>
+      </div>
+
+      <section class="card composer" aria-label="Find clips from a stream">
+        <form id="job-form" novalidate>
+          <label class="field-label" for="url-input">Stream link</label>
+          <div class="url-field">
+            <span class="url-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            </span>
+            <input id="url-input" name="url" type="url" inputmode="url" autocomplete="off"
+                   spellcheck="false" placeholder="Paste a YouTube, Twitch, or other stream link…"
+                   aria-describedby="platform-note permission-note url-error">
+            <span class="platform-badge" id="platform-badge" hidden></span>
+          </div>
+          <p class="platform-note" id="platform-note" aria-live="polite">
+            YouTube and Twitch links get chat-spike detection when chat replay is available.
+            Other platforms fall back to audio peaks, clearly labelled as audio.
+          </p>
+          <p class="field-error" id="url-error" role="alert" hidden></p>
+
+          <div class="actions">
+            <button type="submit" class="btn btn-primary" id="find-btn"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"/></svg> Find clips</button>
+            <button type="button" class="btn btn-ghost" id="demo-btn">Run demo</button>
+          </div>
+          <p class="demo-note">Demo uses synthetic data — no stream is downloaded.</p>
+
+          <details class="settings" id="settings-panel">
+            <summary>
+              <span class="settings-title">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2"/></svg>
+                Clip settings
+              </span>
+              <span class="settings-summary" id="settings-summary"></span>
+            </summary>
+            <div class="settings-grid">
+              <div class="field">
+                <label for="set-before">Seconds before peak</label>
+                <input id="set-before" type="number" min="0" max="120" step="1" value="10">
+              </div>
+              <div class="field">
+                <label for="set-after">Seconds after peak</label>
+                <input id="set-after" type="number" min="0" max="120" step="1" value="10">
+              </div>
+              <div class="field">
+                <label for="set-multiplier">Spike multiplier</label>
+                <input id="set-multiplier" type="number" min="1" max="10" step="0.1" value="2.8">
+                <p class="hint">How far above the usual chat rate counts as a spike.</p>
+              </div>
+              <div class="field">
+                <label for="set-min-msgs">Minimum messages</label>
+                <input id="set-min-msgs" type="number" min="1" max="1000" step="1" value="5">
+                <p class="hint">Ignore spikes quieter than this.</p>
+              </div>
+              <div class="field">
+                <span class="field-label" id="mode-label">Vertical framing</span>
+                <div class="segmented" role="radiogroup" aria-labelledby="mode-label">
+                  <span class="segment">
+                    <input type="radio" id="mode-blur" name="mode" value="blur" checked>
+                    <label for="mode-blur">Blur fill</label>
+                  </span>
+                  <span class="segment">
+                    <input type="radio" id="mode-crop" name="mode" value="crop">
+                    <label for="mode-crop">Centre crop</label>
+                  </span>
+                </div>
+                <p class="hint">How the stream is fitted into a 9:16 reel.</p>
+              </div>
+              <div class="field">
+                <label for="set-top">Maximum clips</label>
+                <input id="set-top" type="number" min="1" max="20" step="1" value="5">
+              </div>
+              <div class="field">
+                <label for="set-captions">Subtitles</label>
+                <select id="set-captions">
+                  <option value="auto" selected>Auto (platform captions)</option>
+                  <option value="whisper">Whisper (local transcription)</option>
+                  <option value="off">Off</option>
+                </select>
+                <p class="hint">Burned into each clip word by word, with the currently spoken word highlighted. Without platform captions (e.g. Twitch), Auto transcribes candidate moments with optional faster-whisper if installed. Off also turns off the retention check below — there is no transcript to score.</p>
+              </div>
+              <div class="field">
+                <label for="set-caption-style">Subtitle style</label>
+                <select id="set-caption-style">
+                  <option value="bold" selected>Bold</option>
+                  <option value="minimal">Minimal</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="set-caption-highlight">Karaoke word highlight</label>
+                <select id="set-caption-highlight">
+                  <option value="true" selected>On — spoken word highlighted</option>
+                  <option value="false">Off — plain captions</option>
+                </select>
+                <p class="hint">Captions are burned in word by word; the word being spoken lights up in the highlight colour.</p>
+              </div>
+              <div class="field">
+                <label for="set-caption-highlight-colour">Highlight colour</label>
+                <div class="colour-row">
+                  <div class="colour-presets" role="group" aria-label="Highlight colour presets">
+                    <button type="button" class="colour-swatch is-selected" data-colour="#FFD700" style="--swatch:#FFD700" aria-label="Yellow" aria-pressed="true"></button>
+                    <button type="button" class="colour-swatch" data-colour="#FFFFFF" style="--swatch:#FFFFFF" aria-label="White" aria-pressed="false"></button>
+                    <button type="button" class="colour-swatch" data-colour="#8CD2E6" style="--swatch:#8CD2E6" aria-label="Soft blue" aria-pressed="false"></button>
+                    <button type="button" class="colour-swatch" data-colour="#5FB878" style="--swatch:#5FB878" aria-label="Green" aria-pressed="false"></button>
+                    <button type="button" class="colour-swatch" data-colour="#E0657A" style="--swatch:#E0657A" aria-label="Rose" aria-pressed="false"></button>
+                  </div>
+                  <input id="set-caption-highlight-colour" type="color" value="#ffd700" aria-label="Custom highlight colour">
+                  <span class="colour-value" id="caption-highlight-colour-value">#FFD700</span>
+                </div>
+                <p class="hint">Default yellow. Pick a preset or choose any colour.</p>
+              </div>
+              <div class="field">
+                <label for="set-motion">Motion graphics</label>
+                <select id="set-motion">
+                  <option value="subtle" selected>Subtle</option>
+                  <option value="bold">Bold</option>
+                  <option value="off">Off</option>
+                </select>
+                <p class="hint">Hook card, spike badge, progress bar and a gentle punch-in at the peak.</p>
+              </div>
+              <div class="field">
+                <label for="set-volume-sensitivity">Volume sensitivity</label>
+                <input id="set-volume-sensitivity" type="number" min="1" max="10" step="0.1" value="1.5">
+                <p class="hint">Minimum loudness spike that counts. Clips rank: chat + volume first, then chat only, then volume only.</p>
+              </div>
+              <div class="field">
+                <label for="set-require-both">Volume must match chat</label>
+                <select id="set-require-both">
+                  <option value="false" selected>No — volume-only clips fill remaining slots</option>
+                  <option value="true">Yes — only clip volume spikes that match chat</option>
+                </select>
+                <p class="hint">Strict: volume-only moments are never cut. If a stream has no chat replay, that means no clips at all.</p>
+              </div>
+              <div class="field">
+                <label for="set-retention-threshold">Retention bar (0–100)</label>
+                <input id="set-retention-threshold" type="number" min="0" max="100" step="1" value="45">
+                <p class="hint">Only applies when a transcript is available (platform captions or Whisper): then moments below this are rejected, however loud they are. Without a transcript the bar cannot reject anything — retention is labelled unverified and clips are ranked by chat/volume only.</p>
+              </div>
+              <div class="field">
+                <label for="set-max-height">Maximum height</label>
+                <select id="set-max-height">
+                  <option value="360">360p</option>
+                  <option value="480">480p</option>
+                  <option value="720" selected>720p</option>
+                  <option value="1080">1080p</option>
+                </select>
+              </div>
+            </div>
+          </details>
+
+          <p class="permission-note" id="permission-note">
+            Only clip streams you own or have permission to repost.
+          </p>
+        </form>
+      </section>
+    </section>
+
+    <!-- How it works -->
+    <ol class="how" aria-label="How it works">
+      <li><span class="how-num">1</span><div><strong>Paste a link</strong><span>YouTube, Twitch, or any VOD yt-dlp can read.</span></div></li>
+      <li><span class="how-num">2</span><div><strong>We find moments worth watching</strong><span>Chat, volume, speech, hook and story scored for retention when a transcript is available; weak moments are rejected with reasons, otherwise clips are labelled unverified.</span></div></li>
+      <li><span class="how-num">3</span><div><strong>Review your Reels</strong><span>9:16 clips with captions and motion, ready to download.</span></div></li>
+    </ol>
+
+    <!-- Job progress -->
+    <section class="card progress-card" id="progress-card" aria-labelledby="progress-heading" hidden>
+      <div class="progress-head">
+        <h2 id="progress-heading">Working on it</h2>
+        <span class="demo-tag" id="progress-demo-tag" hidden>Synthetic demo</span>
+      </div>
+      <div class="progress-track" aria-hidden="true"><span class="progress-fill" id="progress-fill"></span></div>
+      <ol class="steps" id="steps">
+        <li data-step="download"><span class="step-dot" aria-hidden="true"></span>Downloading</li>
+        <li data-step="detect"><span class="step-dot" aria-hidden="true"></span>Analyzing chat + volume</li>
+        <li data-step="cut"><span class="step-dot" aria-hidden="true"></span>Cutting + captions</li>
+        <li data-step="done"><span class="step-dot" aria-hidden="true"></span>Done</li>
+      </ol>
+      <p class="stage-message" id="stage-message" aria-live="polite"></p>
+      <div class="error-box" id="job-error" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+        <div>
+          <p class="error-title">Something went wrong</p>
+          <p class="error-detail" id="job-error-detail"></p>
+          <button type="button" class="btn btn-ghost btn-small" id="retry-btn">Try again</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Results -->
+    <section id="results" aria-labelledby="results-heading" hidden>
+      <div class="results-head">
+        <div>
+          <h2 id="results-heading" tabindex="-1">Your clip feed</h2>
+          <p class="results-count" id="results-count"></p>
+        </div>
+        <span class="demo-tag" id="results-demo-tag" hidden>Synthetic demo</span>
+      </div>
+      <p class="source-banner" id="source-banner" aria-live="polite"></p>
+      <p class="quality-note" id="quality-note" aria-live="polite" hidden></p>
+
+      <div class="empty-state card" id="empty-state" hidden>
+        <span class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 120 72" width="120" height="72" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 52 L28 52 L36 34 L46 62 L54 44 L62 52 L116 52" opacity=".45"/><circle cx="92" cy="24" r="11"/><line x1="100" y1="32" x2="110" y2="42"/></svg>
+        </span>
+        <h3 id="empty-heading">No spikes found</h3>
+        <p id="empty-text">
+          Nothing crossed the current threshold. Try lowering the spike multiplier or the
+          minimum messages in clip settings, then run it again.
+        </p>
+        <p class="empty-guidance" id="empty-guidance" hidden></p>
+        <button type="button" class="btn btn-ghost btn-small" id="empty-settings-btn">Open clip settings</button>
+      </div>
+
+      <section class="card chart-card" id="chart-card" aria-labelledby="chart-heading" hidden>
+        <div class="chart-head">
+          <h3 id="chart-heading">Spike timeline</h3>
+          <p class="chart-legend" id="chart-legend"></p>
+        </div>
+        <div id="chart" role="img" aria-label="Spike timeline chart"></div>
+        <details class="chart-table">
+          <summary>Timeline data as a table</summary>
+          <div class="table-scroll">
+            <table>
+              <caption class="visually-hidden">Activity over time, with detected peaks marked</caption>
+              <thead><tr><th scope="col">Time</th><th scope="col" id="chart-table-count-head">Messages</th><th scope="col">Peak</th></tr></thead>
+              <tbody id="chart-table-body"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+
+      <div class="clip-grid" id="clip-grid"></div>
+
+      <section class="card rejected-card" id="rejected-card" aria-labelledby="rejected-heading" hidden>
+        <div class="rejected-head">
+          <h3 id="rejected-heading">Rejected moments</h3>
+          <p class="rejected-count" id="rejected-count"></p>
+        </div>
+        <p class="rejected-note" id="rejected-note">
+          These candidates were found but not cut, so there is no video for them.
+        </p>
+        <ul class="rejected-list" id="rejected-list"></ul>
+      </section>
+    </section>
+  </main>
+
+  <footer class="wrap site-footer">
+    <p>
+      Publish is dry-run only — nothing is posted anywhere from this page.
+      <span class="credit">Design techniques adapted from the arsenal: Impeccable/unslop, shadcn/BoardUI tokens, Transitions.dev, EvilCharts (muted), Atropos-style tilt.</span>
+    </p>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

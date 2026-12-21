@@ -7,6 +7,19 @@ from pathlib import Path
 from typing import List, Dict, Any
 
 from .detect_spikes import SpikeWindow
+from .post_caption import generate_post_caption
+
+try:
+    from .captions import (
+        DEFAULT_HIGHLIGHT_COLOUR, build_ass, normalise_highlight_colour,
+        slice_cues, write_srt, write_vtt,
+    )
+    from .motion import build_motion_ass, merge_ass, progress_bar_filter, punch_in_filter
+except ImportError:  # captions/motion optional at import time
+    build_ass = slice_cues = write_srt = write_vtt = None  # type: ignore
+    DEFAULT_HIGHLIGHT_COLOUR = "#FFD700"  # type: ignore
+    normalise_highlight_colour = lambda v: DEFAULT_HIGHLIGHT_COLOUR  # type: ignore
+    build_motion_ass = merge_ass = progress_bar_filter = punch_in_filter = None  # type: ignore
 
 
 def require_binary(name: str) -> str:
@@ -40,6 +53,8 @@ def cut_vertical_reel(
     mode: str = "blur",
     width: int = 1080,
     height: int = 1920,
+    extra_filters: list | None = None,
+    ass_path: Path | None = None,
 ) -> Path:
     """Cut [start, end] from video_path and encode a 9:16 H.264/AAC Instagram Reel."""
     ffmpeg = require_binary("ffmpeg")
@@ -60,6 +75,16 @@ def cut_vertical_reel(
             f"[fg]scale={width}:-2:force_original_aspect_ratio=decrease[fg_scaled];"
             f"[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1"
         )
+
+    # Motion/caption chain after layout: punch-in -> progress -> ASS burn-in.
+    chain = [vf]
+    for frag in (extra_filters or []):
+        if frag:
+            chain.append(frag)
+    if ass_path is not None:
+        escaped = str(ass_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        chain.append(f"subtitles='{escaped}'")
+    vf = ",".join(chain)
 
     cmd = [
         ffmpeg,
@@ -98,24 +123,102 @@ def build_review_queue(
     output_dir: Path,
     mode: str = "blur",
     default_hashtags: str = "#clips #highlights",
+    fused_by_id: Dict[str, Dict[str, Any]] | None = None,
+    caption_cues: list | None = None,
+    captions_status: str = "none",
+    caption_style: str = "bold",
+    caption_highlight: bool = True,
+    caption_highlight_color: str = DEFAULT_HIGHLIGHT_COLOUR,
+    motion: str = "subtle",
+    source_title: str = "",
+    streamer: str = "",
+    platform: str = "",
+    retention_by_id: Dict[str, Dict[str, Any]] | None = None,
 ) -> Path:
-    """Cut all detected spike windows into vertical Reels and write clips/queue.json."""
+    """Cut all detected spike windows into vertical Reels and write clips/queue.json.
+
+    Optional integration (web UI): fused_by_id carries fusion tier/signals/
+    scores per window id; caption_cues are full-VOD speech cues sliced per
+    clip and burned in with word highlighting, plus .srt/.vtt sidecars;
+    motion is off|subtle|bold (hook card, spike badge, progress bar,
+    punch-in zoom). Word-by-word karaoke captions are on by default:
+    the currently-spoken word is highlighted amber-yellow
+    (``caption_highlight_color="#FFD700"``; hex or named preset,
+    invalid values fall back to yellow) and
+    ``caption_highlight=False`` turns the highlight off (plain
+    phrases, no karaoke tags). Retention/topic fields in
+    ``retention_by_id`` pass through to the queue unchanged, including
+    additive fields added later.
+    """
+    caption_highlight_color = normalise_highlight_colour(caption_highlight_color)
     output_dir.mkdir(parents=True, exist_ok=True)
     queue: List[Dict[str, Any]] = []
 
     for window in windows:
         out_file = output_dir / f"{window.id}.mp4"
+        fused = (fused_by_id or {}).get(window.id, {})
+        retention = (retention_by_id or {}).get(window.id, {})
+        duration = max(1.0, window.clip_end - window.clip_start)
+        peak_offset = max(0.0, window.peak_time - window.clip_start)
+        extra_filters: list = []
+        ass_docs: list = []
+        clip_cues: list = []
+        if caption_cues and slice_cues is not None:
+            clip_cues = slice_cues(caption_cues, window.clip_start, window.clip_end)
+            if clip_cues:
+                ass_docs.append(build_ass(
+                    clip_cues, style=caption_style,
+                    highlight_words=bool(caption_highlight),
+                    highlight_color=caption_highlight_color))
+        if motion in ("subtle", "bold") and build_motion_ass is not None:
+            label = fused.get("priority_label") or (
+                "Volume spike" if getattr(window, "source", "chat") == "audio" else "Chat spike")
+            ass_docs.append(build_motion_ass(
+                peak_offset, duration,
+                spike_label=f"{window.multiplier}x {label.lower()}!",
+                intensity=motion, spike_score=window.multiplier,
+                hook_text=str(retention.get("hook_text") or "")))
+            for frag in (punch_in_filter(peak_offset, duration, 1080, 1920, motion),
+                         progress_bar_filter(duration, 1080, 1920, motion)):
+                if frag:
+                    extra_filters.append(frag)
+        ass_path = None
+        if ass_docs:
+            ass_path = output_dir / f"{window.id}.ass"
+            ass_path.write_text(merge_ass(*ass_docs), encoding="utf-8")
         cut_vertical_reel(
             video_path=video_path,
             output_path=out_file,
             start=window.clip_start,
             end=window.clip_end,
             mode=mode,
+            extra_filters=extra_filters,
+            ass_path=ass_path,
         )
-        caption = (
-            f"Hype moment at {int(window.peak_time // 60)}:{int(window.peak_time % 60):02d} "
-            f"({window.multiplier}x chat spike!) {default_hashtags}"
-        ).strip()
+        srt_name = vtt_name = None
+        if clip_cues:
+            srt_name = f"{window.id}.srt"; vtt_name = f"{window.id}.vtt"
+            (output_dir / srt_name).write_text(write_srt(clip_cues), encoding="utf-8")
+            (output_dir / vtt_name).write_text(write_vtt(clip_cues), encoding="utf-8")
+        # Instagram post caption + ranked hooks (src/post_caption.py):
+        # generated locally from transcript/chat/signals, humanized, draft
+        # only. `caption` stays the ready-to-post text the publisher uses.
+        post = generate_post_caption(
+            transcript=" ".join(c.text for c in clip_cues),
+            sample_messages=list(getattr(window, "sample_messages", []) or []),
+            tier=fused.get("tier"),
+            signals=fused.get("signals"),
+            multiplier=window.multiplier,
+            peak_time=window.peak_time,
+            source_title=source_title,
+            streamer=streamer,
+            platform=platform,
+            default_hashtags=default_hashtags,
+        )
+        caption = post["caption"]
+        hook_text = str(retention.get("hook_text") or "").strip()
+        if hook_text and hook_text not in post.get("hooks", []):
+            post = {**post, "hooks": [hook_text] + list(post.get("hooks", []))[:2]}
         queue.append(
             {
                 **window.to_dict(),
@@ -123,7 +226,30 @@ def build_review_queue(
                 "clip_file": str(out_file),
                 "filename": out_file.name,
                 "caption": caption,
+                "hooks": post["hooks"],
+                "hashtags": post["hashtags"],
+                "post_caption": post,
                 "status": "pending_review",
+                **{k: fused[k] for k in
+                   ("signals", "tier", "priority_label", "chat_score",
+                    "volume_score", "combined_score", "audio_peak_time")
+                   if k in fused},
+                "source": fused.get("source", getattr(window, "source", "chat")),
+                "captions_status": captions_status if clip_cues else "none",
+                "caption_highlight": bool(caption_highlight),
+                "caption_highlight_color": caption_highlight_color,
+                "srt_filename": srt_name,
+                "vtt_filename": vtt_name,
+                "motion": motion,
+                "duration": round(duration, 2),
+                # All retention fields pass through unchanged, including
+                # additive topic/context fields (topic_label,
+                # context_reason, ...) -- no whitelist to fall behind.
+                **retention,
+                # Any extra fused fields likewise, without overwriting.
+                **{k: v for k, v in fused.items()
+                   if k not in ("id", "peak_time", "clip_start", "clip_end",
+                                "source")},
             }
         )
 

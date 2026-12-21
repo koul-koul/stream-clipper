@@ -5,10 +5,12 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .detect_spikes import ChatMessage, SpikeWindow
+from .platforms import CHAT_TWITCH_OPTIONAL, detect_platform
 
 
 def _find_yt_dlp() -> List[str]:
@@ -19,11 +21,36 @@ def _find_yt_dlp() -> List[str]:
 
 
 def is_youtube_url(url: str) -> bool:
-    return bool(re.search(r"(youtube\.com|youtu\.be)", url, re.IGNORECASE))
+    """Hostname-based check (not substring): query strings and lookalike
+    hosts such as youtube.com.evil.example must not fool this."""
+    return detect_platform(url).platform == "youtube"
 
 
 def is_twitch_url(url: str) -> bool:
-    return bool(re.search(r"twitch\.tv", url, re.IGNORECASE))
+    return detect_platform(url).platform == "twitch"
+
+
+def _find_caption_file(work_dir: Path, video_stem: str) -> Optional[Path]:
+    """Pick the best platform caption sidecar yt-dlp wrote, if any.
+
+    Preference: English .srt, English .vtt, any .srt, any .vtt.
+    The YouTube live_chat JSON is chat replay, not captions, and is excluded.
+    """
+    candidates = [
+        p for p in list(work_dir.glob(f"{video_stem}*.srt"))
+        + list(work_dir.glob(f"{video_stem}*.vtt"))
+        if "live_chat" not in p.name
+    ]
+    if not candidates:
+        return None
+
+    def rank(p: Path) -> tuple:
+        name = p.name.lower()
+        is_en = ".en" in name or name.startswith("en.")
+        return (0 if is_en else 1, 0 if p.suffix.lower() == ".srt" else 1,
+                -p.stat().st_mtime)
+
+    return sorted(candidates, key=rank)[0]
 
 
 def download_stream_and_chat(
@@ -31,9 +58,29 @@ def download_stream_and_chat(
     work_dir: Path,
     max_height: int = 720,
 ) -> Tuple[Path, Optional[Path]]:
-    """Download a permitted YouTube/Twitch VOD and its chat replay when available.
+    """Download a permitted VOD and its chat replay when available.
 
-    Returns (video_path, chat_path_or_none).
+    Returns (video_path, chat_path_or_none). Kept for existing CLI callers;
+    use download_stream_chat_and_captions() to also get platform captions.
+    """
+    video_path, chat_path, _caption_path = download_stream_chat_and_captions(
+        url=url, work_dir=work_dir, max_height=max_height
+    )
+    return video_path, chat_path
+
+
+def download_stream_chat_and_captions(
+    url: str,
+    work_dir: Path,
+    max_height: int = 720,
+) -> Tuple[Path, Optional[Path], Optional[Path]]:
+    """Download a permitted VOD, chat replay, and platform captions.
+
+    Returns (video_path, chat_path_or_none, caption_path_or_none) where the
+    caption path is an .srt/.vtt sidecar from the platform's own caption
+    tracks (manual or auto-generated, English preferred) when available.
+    Speech-to-text fallback for videos without platform captions is handled
+    elsewhere (src/captions.py); this function never fabricates captions.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     # Clean previous downloads inside this job folder? Keep unique basename via yt-dlp id.
@@ -45,16 +92,40 @@ def download_stream_and_chat(
         f"bv*[height<={max_height}][ext=mp4]+ba[ext=m4a]/b[height<={max_height}][ext=mp4]/b[height<={max_height}]/b",
         "--merge-output-format",
         "mp4",
+        "--write-info-json",
         "--no-playlist",
         "--output",
         output_template,
     ]
 
-    if is_youtube_url(url):
-        cmd.extend(["--write-subs", "--sub-langs", "live_chat", "--sub-format", "json"])
+    info = detect_platform(url)
+    # Platform caption tracks (manual + auto-generated, English preferred,
+    # srt/vtt) for YouTube and generic sites where available. On YouTube the
+    # live_chat replay rides along as an extra "language"; --sub-format is a
+    # preference list, and live_chat only exists as json so it still lands.
+    if info.platform == "youtube":
+        cmd.extend([
+            "--write-subs", "--write-auto-subs",
+            "--sub-langs", "live_chat,en.*,en",
+            "--sub-format", "srt/vtt/json/best",
+        ])
+    else:
+        cmd.extend([
+            "--write-subs", "--write-auto-subs",
+            "--sub-langs", "en.*,en",
+            "--sub-format", "srt/vtt/best",
+        ])
 
-    cmd.append(url)
-    subprocess.run(cmd, check=True)
+    # "--" stops a crafted URL (e.g. starting with "-") being parsed as a
+    # yt-dlp option; URLs now arrive from a web form, so treat as untrusted.
+    cmd.extend(["--", url])
+    try:
+        # stdout (progress) still streams; stderr is captured so callers can
+        # map failures (private/unsupported/live) to clear messages.
+        subprocess.run(cmd, check=True, stderr=subprocess.PIPE, text=True)
+    except subprocess.CalledProcessError as exc:
+        tail = (exc.stderr or "").strip()[-2000:]
+        raise RuntimeError(f"yt-dlp failed: {tail}" if tail else "yt-dlp failed.") from None
 
     videos = sorted(
         [p for p in work_dir.glob("*.mp4")],
@@ -65,29 +136,143 @@ def download_stream_and_chat(
         raise RuntimeError(f"yt-dlp did not produce an MP4 file in {work_dir}")
     video_path = videos[0]
 
+    caption_path = _find_caption_file(work_dir, video_path.stem)
+
     chat_candidates = sorted(
         [p for p in work_dir.glob(f"{video_path.stem}*.live_chat.json")],
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
     if chat_candidates:
-        return video_path, chat_candidates[0]
+        return video_path, chat_candidates[0], caption_path
 
-    # Optional Twitch chat fetch via chat-downloader if installed
-    if is_twitch_url(url):
+    # Twitch VOD chat replay: built-in GraphQL fetch first (no extra
+    # install), chat_downloader binary as fallback if present.
+    if info.platform == "twitch" and info.chat_support == CHAT_TWITCH_OPTIONAL:
         chat_out = work_dir / f"{video_path.stem}.twitch_chat.json"
-        if shutil.which("chat_downloader"):
+        vod_id = twitch_vod_id(url)
+        if vod_id:
+            try:
+                messages = fetch_twitch_chat_messages(vod_id)
+            except Exception:
+                messages = []
+            if messages:
+                chat_out.write_text(json.dumps(
+                    [{"time": m.time, "user": m.user, "message": m.message}
+                     for m in messages]), encoding="utf-8")
+                return video_path, chat_out, caption_path
+        downloader = _find_chat_downloader()
+        if downloader:
             try:
                 subprocess.run(
-                    ["chat_downloader", url, "--output", str(chat_out)],
-                    check=True,
+                    [*downloader, "--output", str(chat_out),
+                     "--overwrite", "--quiet", "--", url],
+                    check=True, stdin=subprocess.DEVNULL,
                 )
-                if chat_out.exists():
-                    return video_path, chat_out
-            except subprocess.CalledProcessError:
+                if chat_out.exists() and chat_out.stat().st_size > 2:
+                    return video_path, chat_out, caption_path
+            except (subprocess.CalledProcessError, OSError):
                 pass
 
-    return video_path, None
+    return video_path, None, caption_path
+
+
+# ---------------------------------------------------------------------------
+# Twitch VOD chat replay (built in, no chat-downloader dependency)
+#
+# chat-downloader 0.2.8 breaks against current Twitch: its VideoMetadata
+# persisted-query hash is stale, so it dies before fetching any comments,
+# and its retry path crashes without a TTY. The comments query itself
+# still works, so we call Twitch's public GraphQL endpoint directly with
+# the public web client id and the VideoCommentsByOffsetOrCursor
+# persisted query, paginating by cursor. Stdlib only.
+# ---------------------------------------------------------------------------
+
+_TWITCH_GQL_URL = "https://gql.twitch.tv/gql"
+_TWITCH_CLIENT_ID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp"  # public web client id
+_TWITCH_COMMENTS_HASH = (
+    "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a")
+
+
+def twitch_vod_id(url: str) -> Optional[str]:
+    match = re.search(r"twitch\.tv/videos/(\d+)", url or "")
+    return match.group(1) if match else None
+
+
+def _twitch_gql_page(vod_id: str, cursor: Optional[str],
+                     opener=None) -> dict:
+    variables: Dict[str, Any] = {"videoID": str(vod_id)}
+    if cursor:
+        variables["cursor"] = cursor
+    else:
+        variables["contentOffsetSeconds"] = 0
+    payload = json.dumps([{
+        "operationName": "VideoCommentsByOffsetOrCursor",
+        "variables": variables,
+        "extensions": {"persistedQuery": {
+            "version": 1, "sha256Hash": _TWITCH_COMMENTS_HASH}},
+    }]).encode("utf-8")
+    request = urllib.request.Request(
+        _TWITCH_GQL_URL, data=payload, method="POST",
+        headers={"Client-ID": _TWITCH_CLIENT_ID,
+                 "Content-Type": "text/plain;charset=UTF-8"})
+    open_fn = opener or urllib.request.urlopen
+    with open_fn(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def fetch_twitch_chat_messages(vod_id: str, max_messages: int = 200_000,
+                               opener=None) -> List[ChatMessage]:
+    """All chat replay messages for a Twitch VOD, timestamped in seconds.
+
+    Raises RuntimeError with a plain message when Twitch returns an
+    error shape instead of comments (stale persisted hash, private VOD).
+    """
+    messages: List[ChatMessage] = []
+    cursor: Optional[str] = None
+    while len(messages) < max_messages:
+        data = _twitch_gql_page(vod_id, cursor, opener=opener)
+        try:
+            comments = data[0]["data"]["video"]["comments"]
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError(
+                "Twitch chat replay could not be retrieved for this VOD."
+            ) from None
+        if not comments:
+            break
+        edges = comments.get("edges") or []
+        if not edges:
+            break
+        for edge in edges:
+            cursor = edge.get("cursor") or cursor
+            node = edge.get("node") or {}
+            fragments = ((node.get("message") or {}).get("fragments") or [])
+            text = "".join(str(f.get("text", "")) for f in fragments
+                           if isinstance(f, dict)).strip()
+            if not text:
+                continue
+            commenter = node.get("commenter") or {}
+            messages.append(ChatMessage(
+                time=float(node.get("contentOffsetSeconds") or 0),
+                user=str(commenter.get("displayName")
+                         or commenter.get("login") or "viewer"),
+                message=text))
+            if len(messages) >= max_messages:
+                break
+        if not (comments.get("pageInfo") or {}).get("hasNextPage"):
+            break
+    messages.sort(key=lambda m: m.time)
+    return messages
+
+
+def _find_chat_downloader() -> Optional[List[str]]:
+    exe = shutil.which("chat_downloader")
+    if exe:
+        return [exe]
+    sibling = Path(sys.executable).with_name("chat_downloader")
+    if sibling.is_file():
+        return [str(sibling)]
+    return None
 
 
 def parse_youtube_live_chat(path: Path) -> List[ChatMessage]:
@@ -137,19 +322,11 @@ def parse_youtube_live_chat(path: Path) -> List[ChatMessage]:
     return messages
 
 
-def detect_audio_energy_spikes(
-    video_path: Path,
-    before_seconds: float = 10.0,
-    after_seconds: float = 10.0,
-    bucket_seconds: float = 2.0,
-    top_n: int = 5,
-    cooldown_seconds: float = 25.0,
-    video_duration: Optional[float] = None,
-) -> List[SpikeWindow]:
-    """Fallback hype detector when a VOD has no chat replay.
+def _audio_rms_buckets(video_path: Path, bucket_seconds: float = 2.0) -> dict:
+    """Max RMS level (dB) per time bucket, via one FFmpeg astats pass.
 
-    Uses FFmpeg astats per short window to pick the loudest audio energy bursts
-    (cheering, yelling, big moments).
+    Returns {bucket_index: db}. Empty dict when the video has no usable
+    audio. Raises RuntimeError only when ffmpeg itself is missing.
     """
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -169,7 +346,7 @@ def detect_audio_energy_spikes(
     proc = subprocess.run(cmd, capture_output=True, text=True)
     combined = proc.stdout + "\n" + proc.stderr
 
-    pts_times: List[Tuple[float, float]] = []
+    buckets: dict[int, float] = {}
     current_t: Optional[float] = None
     for line in combined.splitlines():
         m_pts = re.search(r"pts_time:([0-9.]+)", line)
@@ -180,19 +357,42 @@ def detect_audio_energy_spikes(
         if m_rms and current_t is not None:
             rms_db = float(m_rms.group(1))
             if rms_db > -90.0:
-                pts_times.append((current_t, rms_db))
+                b = int(current_t // bucket_seconds)
+                if b not in buckets or rms_db > buckets[b]:
+                    buckets[b] = rms_db
             current_t = None
+    return buckets
 
-    if not pts_times:
+
+def _timeline_from_buckets(buckets: dict, bucket_seconds: float,
+                           max_points: int = 240) -> List[dict]:
+    """[{t, db}] series from RMS buckets, grouped down to <= max_points."""
+    if not buckets:
         return []
+    items = sorted(buckets.items())
+    group = max(1, -(-len(items) // max_points))  # ceil
+    timeline = []
+    for i in range(0, len(items), group):
+        chunk = items[i:i + group]
+        timeline.append({
+            "t": round(chunk[0][0] * bucket_seconds, 2),
+            "db": round(max(db for _b, db in chunk), 2),
+        })
+    return timeline
 
-    # Bucket RMS dB values into bucket_seconds windows (max dB per bucket)
-    buckets: dict[int, float] = {}
-    for t, db in pts_times:
-        b = int(t // bucket_seconds)
-        if b not in buckets or db > buckets[b]:
-            buckets[b] = db
 
+def audio_rms_timeline(video_path: Path, bucket_seconds: float = 2.0) -> List[dict]:
+    """Audio RMS bucket series [{t, db}] for charting alongside chat volume."""
+    return _timeline_from_buckets(
+        _audio_rms_buckets(video_path, bucket_seconds), bucket_seconds)
+
+
+def _windows_from_buckets(buckets: dict, before_seconds: float,
+                          after_seconds: float, bucket_seconds: float,
+                          top_n: int, cooldown_seconds: float,
+                          video_duration: Optional[float]) -> List[SpikeWindow]:
+    if not buckets:
+        return []
     sorted_db = sorted(buckets.values())
     baseline_db = sorted_db[len(sorted_db) // 2]
 
@@ -227,7 +427,76 @@ def detect_audio_energy_spikes(
                 multiplier=multiplier,
                 message_count=0,
                 sample_messages=[f"Audio peak ({db:.1f} dB vs {baseline_db:.1f} dB median)"],
+                source="audio",
             )
         )
-
     return windows
+
+
+def detect_audio_energy_spikes(
+    video_path: Path,
+    before_seconds: float = 10.0,
+    after_seconds: float = 10.0,
+    bucket_seconds: float = 2.0,
+    top_n: int = 5,
+    cooldown_seconds: float = 25.0,
+    video_duration: Optional[float] = None,
+) -> List[SpikeWindow]:
+    """Fallback hype detector when a VOD has no chat replay.
+
+    Uses FFmpeg astats per short window to pick the loudest audio energy bursts
+    (cheering, yelling, big moments). Windows are source="audio" and must
+    never be presented as chat spikes. When chat data exists, volume spikes
+    only boost corresponding chat spikes (see src/fusion.py); audio-only
+    clips are only produced when chat is unavailable.
+    """
+    windows, _timeline = detect_audio_energy_spikes_with_timeline(
+        video_path=video_path, before_seconds=before_seconds,
+        after_seconds=after_seconds, bucket_seconds=bucket_seconds,
+        top_n=top_n, cooldown_seconds=cooldown_seconds,
+        video_duration=video_duration,
+    )
+    return windows
+
+
+def detect_audio_energy_spikes_with_timeline(
+    video_path: Path,
+    before_seconds: float = 10.0,
+    after_seconds: float = 10.0,
+    bucket_seconds: float = 2.0,
+    top_n: int = 5,
+    cooldown_seconds: float = 25.0,
+    video_duration: Optional[float] = None,
+) -> Tuple[List[SpikeWindow], List[dict]]:
+    """Like detect_audio_energy_spikes, plus the RMS bucket timeline.
+
+    Returns (windows, [{t, db}, ...]) from a single FFmpeg pass, so the web
+    UI can chart volume alongside chat and the fusion step can match volume
+    peaks to chat spikes without re-decoding the audio.
+    """
+    buckets = _audio_rms_buckets(video_path, bucket_seconds)
+    windows = _windows_from_buckets(
+        buckets, before_seconds, after_seconds, bucket_seconds,
+        top_n, cooldown_seconds, video_duration,
+    )
+    return windows, _timeline_from_buckets(buckets, bucket_seconds)
+
+
+def load_source_metadata(video_path: Path) -> dict:
+    """Title/streamer/platform from yt-dlp's .info.json sidecar, if present.
+
+    Best-effort and honest: missing/corrupt sidecar returns {} so caption
+    generation falls back to signals-only instead of inventing a title.
+    """
+    info_path = video_path.with_suffix(".info.json")
+    try:
+        data = json.loads(info_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        "source_title": str(data.get("title") or "").strip(),
+        "streamer": str(data.get("channel") or data.get("uploader") or "").strip(),
+        "platform": str(data.get("extractor_key") or data.get("extractor") or "").strip(),
+    }
