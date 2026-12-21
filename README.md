@@ -90,6 +90,19 @@ built with libass for subtitle burn-in) on your PATH.
 > **Permissions note:** Only clip streams you own or have explicit creator
 > permission to repost (e.g., official creator clipping programs).
 
+### Instagram captions and hooks per clip
+
+Each clip card also gets a ready-to-post Instagram caption with 2-3 ranked
+hook options, generated locally (no API keys, no third-party service) from
+the clip's transcript/chat, tier/signals, spike size, timestamp and source
+title/streamer when yt-dlp metadata is available. A humanizer pass strips
+stock AI phrasing and generic hype. Edit the caption in place, tap another
+hook to swap it in, and copy it into Instagram. Hooks/caption/hashtags are
+stored in `queue.json` (`hooks`, `caption`, `hashtags`, `post_caption`).
+Inspired by the ig-reel/ig-caption/ig-human principles in
+[postzen-dev/instagram-agent-skill](https://github.com/postzen-dev/instagram-agent-skill)
+(MIT); templates here are original and nothing is posted automatically.
+
 ### Publishing from the UI is dry-run only
 
 The web UI never posts to Instagram. Its publish button is a **dry run** that

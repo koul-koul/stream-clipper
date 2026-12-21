@@ -91,6 +91,7 @@ def download_stream_chat_and_captions(
         f"bv*[height<={max_height}][ext=mp4]+ba[ext=m4a]/b[height<={max_height}][ext=mp4]/b[height<={max_height}]/b",
         "--merge-output-format",
         "mp4",
+        "--write-info-json",
         "--no-playlist",
         "--output",
         output_template,
@@ -367,3 +368,23 @@ def detect_audio_energy_spikes_with_timeline(
         top_n, cooldown_seconds, video_duration,
     )
     return windows, _timeline_from_buckets(buckets, bucket_seconds)
+
+
+def load_source_metadata(video_path: Path) -> dict:
+    """Title/streamer/platform from yt-dlp's .info.json sidecar, if present.
+
+    Best-effort and honest: missing/corrupt sidecar returns {} so caption
+    generation falls back to signals-only instead of inventing a title.
+    """
+    info_path = video_path.with_suffix(".info.json")
+    try:
+        data = json.loads(info_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        "source_title": str(data.get("title") or "").strip(),
+        "streamer": str(data.get("channel") or data.get("uploader") or "").strip(),
+        "platform": str(data.get("extractor_key") or data.get("extractor") or "").strip(),
+    }

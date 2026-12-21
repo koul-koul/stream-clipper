@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import List, Dict, Any
 
 from .detect_spikes import SpikeWindow
+from .post_caption import generate_post_caption
 
 try:
     from .captions import build_ass, slice_cues, write_srt, write_vtt
@@ -122,6 +123,9 @@ def build_review_queue(
     captions_status: str = "none",
     caption_style: str = "bold",
     motion: str = "subtle",
+    source_title: str = "",
+    streamer: str = "",
+    platform: str = "",
 ) -> Path:
     """Cut all detected spike windows into vertical Reels and write clips/queue.json.
 
@@ -175,18 +179,22 @@ def build_review_queue(
             srt_name = f"{window.id}.srt"; vtt_name = f"{window.id}.vtt"
             (output_dir / srt_name).write_text(write_srt(clip_cues), encoding="utf-8")
             (output_dir / vtt_name).write_text(write_vtt(clip_cues), encoding="utf-8")
-        timestamp = f"{int(window.peak_time // 60)}:{int(window.peak_time % 60):02d}"
-        if getattr(window, "source", "chat") == "audio":
-            # Audio-energy fallback: never claim a chat spike we didn't measure.
-            caption = (
-                f"Hype moment at {timestamp} "
-                f"(audio peak, {window.multiplier}x median volume) {default_hashtags}"
-            ).strip()
-        else:
-            caption = (
-                f"Hype moment at {timestamp} "
-                f"({window.multiplier}x chat spike!) {default_hashtags}"
-            ).strip()
+        # Instagram post caption + ranked hooks (src/post_caption.py):
+        # generated locally from transcript/chat/signals, humanized, draft
+        # only. `caption` stays the ready-to-post text the publisher uses.
+        post = generate_post_caption(
+            transcript=" ".join(c.text for c in clip_cues),
+            sample_messages=list(getattr(window, "sample_messages", []) or []),
+            tier=fused.get("tier"),
+            signals=fused.get("signals"),
+            multiplier=window.multiplier,
+            peak_time=window.peak_time,
+            source_title=source_title,
+            streamer=streamer,
+            platform=platform,
+            default_hashtags=default_hashtags,
+        )
+        caption = post["caption"]
         queue.append(
             {
                 **window.to_dict(),
@@ -194,6 +202,9 @@ def build_review_queue(
                 "clip_file": str(out_file),
                 "filename": out_file.name,
                 "caption": caption,
+                "hooks": post["hooks"],
+                "hashtags": post["hashtags"],
+                "post_caption": post,
                 "status": "pending_review",
                 **{k: fused[k] for k in
                    ("signals", "tier", "priority_label", "chat_score",

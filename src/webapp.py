@@ -45,6 +45,7 @@ try:  # normal package import: python -m src.webapp
         detect_audio_energy_spikes_with_timeline,
         download_stream_and_chat,
         download_stream_chat_and_captions,
+        load_source_metadata,
         parse_youtube_live_chat,
     )
     from .captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_audio
@@ -63,6 +64,7 @@ except ImportError:  # pragma: no cover - direct `python src/webapp.py` fallback
         detect_audio_energy_spikes_with_timeline,
         download_stream_and_chat,
         download_stream_chat_and_captions,
+        load_source_metadata,
         parse_youtube_live_chat,
     )
     from src.captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_audio
@@ -432,6 +434,9 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
         captions_status=captions_status,
         caption_style=settings.get("caption_style", "bold"),
         motion=settings.get("motion", "subtle"),
+        source_title=job.get("_source_title", ""),
+        streamer=job.get("_streamer", ""),
+        platform=job.get("_platform_name", ""),
     )
     queue = json.loads(Path(queue_path).read_text(encoding="utf-8"))
     clips = []
@@ -461,6 +466,9 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
             "multiplier": item.get("multiplier"),
             "message_count": item.get("message_count"),
             "caption": item.get("caption"),
+            "hooks": item.get("hooks") or [],
+            "hashtags": item.get("hashtags") or [],
+            "post_caption": item.get("post_caption"),
             "status": item.get("status", "pending_review"),
             "source": item.get("source", source),
             "video_url": f"/api/jobs/{job['id']}/clips/{quote(filename)}",
@@ -604,6 +612,12 @@ def run_url_pipeline(job: Dict[str, Any], url: str, info: PlatformInfo) -> None:
     # local path stays server-side, only availability is exposed.
     _update_job(job, platform_captions=caption_path is not None,
                 _caption_path=str(caption_path) if caption_path else None)
+    # Source title/streamer for per-clip Instagram captions (info.json
+    # sidecar; empty when unavailable, never invented).
+    meta = load_source_metadata(Path(video_path))
+    _update_job(job, _source_title=meta.get("source_title", ""),
+                _streamer=meta.get("streamer", ""),
+                _platform_name=meta.get("platform") or info.display_name)
 
     try:
         duration = get_video_duration(video_path)

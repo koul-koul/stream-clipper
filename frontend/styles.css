@@ -531,6 +531,29 @@ main { display: grid; gap: 2.2rem; padding: 2.4rem 0 1rem; }
 .clip-caption { margin: 0; color: var(--text-muted); font-size: 0.88rem; overflow-wrap: anywhere; }
 .clip-caption:empty { display: none; }
 
+/* Instagram post caption block on each clip card */
+.post-caption { display: grid; gap: 0.5rem; }
+.post-caption-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.post-caption-head h4 { margin: 0; font-size: 0.68rem; font-weight: 650; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.08em; }
+.copy-caption { padding: 0.28rem 0.7rem; font-size: 0.78rem; }
+.caption-text {
+  width: 100%; box-sizing: border-box; resize: vertical; min-height: 5.2rem;
+  background: var(--surface-inset); color: var(--text);
+  border: 1px solid var(--border); border-radius: 12px;
+  padding: 0.65rem 0.75rem; font: inherit; font-size: 0.86rem; line-height: 1.45;
+}
+.caption-text:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+.hook-options { display: grid; gap: 0.35rem; }
+.hook-label { font-size: 0.68rem; font-weight: 650; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.08em; }
+.hook-chip {
+  text-align: left; cursor: pointer; font: inherit; font-size: 0.8rem;
+  color: var(--text-muted); background: transparent;
+  border: 1px solid var(--border); border-radius: 999px; padding: 0.34rem 0.7rem;
+  overflow-wrap: anywhere; transition: border-color var(--motion-fast), color var(--motion-fast);
+}
+.hook-chip:hover { color: var(--text); border-color: var(--border-strong); }
+.copy-state { font-size: 0.76rem; color: var(--text-faint); min-height: 1em; }
+
 .clip-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: auto; padding-top: 0.3rem; }
 .clip-actions .btn { flex: 1 1 auto; }
 .clip-actions .btn-dry { color: #0a0a0b; background: #f4f4f5; flex-basis: 100%; }

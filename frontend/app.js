@@ -844,7 +844,60 @@ function renderClipCard(clip, index, job, spikes) {
     body.appendChild(box);
   }
 
-  if (clip.caption) body.appendChild(el("p", "clip-caption", clip.caption));
+  /* Instagram post caption: ranked hooks + editable ready-to-post text.
+     Generated locally by the backend; copy is the only action here —
+     nothing is posted from the UI (publish stays dry-run). */
+  if (clip.caption) {
+    const post = el("div", "post-caption");
+    const head = el("div", "post-caption-head");
+    head.appendChild(el("h4", null, "Instagram caption"));
+    const copyBtn = el("button", "btn btn-ghost btn-small copy-caption", "Copy");
+    copyBtn.type = "button";
+    head.appendChild(copyBtn);
+    post.appendChild(head);
+
+    const area = document.createElement("textarea");
+    area.className = "caption-text";
+    area.value = clip.caption;
+    area.rows = 5;
+    area.setAttribute("aria-label", `Instagram caption for clip ${index + 1}, editable`);
+    post.appendChild(area);
+
+    const hooks = Array.isArray(clip.hooks) ? clip.hooks : [];
+    if (hooks.length > 1) {
+      const hookBox = el("div", "hook-options");
+      hookBox.appendChild(el("span", "hook-label", "Other hooks — tap to use"));
+      hooks.slice(1).forEach((hook) => {
+        if (!hook || !hook.text) return;
+        const chip = el("button", "hook-chip",
+          hook.score != null ? `${hook.text} · ${hook.score}` : hook.text);
+        chip.type = "button";
+        chip.title = hook.formula ? `Hook style: ${hook.formula}` : "Use this hook";
+        chip.addEventListener("click", () => {
+          const lines = area.value.split("\n");
+          lines[0] = hook.text;
+          area.value = lines.join("\n");
+          area.focus();
+        });
+        hookBox.appendChild(chip);
+      });
+      post.appendChild(hookBox);
+    }
+
+    const copyState = el("span", "copy-state");
+    copyState.setAttribute("aria-live", "polite");
+    post.appendChild(copyState);
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(area.value);
+        copyState.textContent = "Copied — paste it into Instagram.";
+      } catch (err) {
+        area.select();
+        copyState.textContent = "Select the text and copy it manually.";
+      }
+    });
+    body.appendChild(post);
+  }
 
   const actions = el("div", "clip-actions");
   const dryRunBtn = el("button", "btn btn-dry btn-small", "Publish dry-run");

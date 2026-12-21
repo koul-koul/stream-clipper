@@ -11,6 +11,7 @@ from .detect_spikes import detect_chat_spikes, load_chat_log
 from .fetch_stream import (
     detect_audio_energy_spikes,
     download_stream_and_chat,
+    load_source_metadata,
     parse_youtube_live_chat,
 )
 from .instagram_publisher import publish_reel_from_queue
@@ -193,11 +194,15 @@ def main() -> None:
             print("No hype moments detected.")
             return
 
+        meta = load_source_metadata(Path(video_path))
         queue_path = build_review_queue(
             video_path=video_path,
             windows=windows,
             output_dir=Path(args.out),
             mode=args.mode,
+            source_title=meta.get("source_title", ""),
+            streamer=meta.get("streamer", ""),
+            platform=meta.get("platform", ""),
         )
         print(f"Cut {len(windows)} vertical Reel(s). Review queue: {queue_path}")
         print(json.dumps([w.to_dict() for w in windows], indent=2))
@@ -219,11 +224,15 @@ def main() -> None:
         if not windows:
             print("No chat spikes met the threshold. Try lowering --multiplier or --min-msgs.")
             return
+        meta = load_source_metadata(Path(video_path))
         queue_path = build_review_queue(
             video_path=video_path,
             windows=windows,
             output_dir=Path(args.out),
             mode=args.mode,
+            source_title=meta.get("source_title", ""),
+            streamer=meta.get("streamer", ""),
+            platform=meta.get("platform", ""),
         )
         print(f"Cut {len(windows)} vertical Reel(s). Review queue: {queue_path}")
         return
