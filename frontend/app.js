@@ -54,6 +54,8 @@ const els = {
   chartTableCountHead: $("chart-table-count-head"),
   clipGrid: $("clip-grid"),
   rejectedCard: $("rejected-card"),
+  rejectedHeading: $("rejected-heading"),
+  rejectedNote: $("rejected-note"),
   rejectedCount: $("rejected-count"),
   rejectedList: $("rejected-list"),
 };
@@ -214,6 +216,30 @@ function hideUrlError() {
 
 /* ---------- settings ---------- */
 
+/* "#RRGGBB" uppercase, falling back to the default karaoke yellow. */
+function normalizeColour(value) {
+  const match = /^#([0-9a-f]{6})$/i.exec(String(value || "").trim());
+  return match ? `#${match[1].toUpperCase()}` : "#FFD700";
+}
+
+function syncHighlightColour() {
+  const input = $("set-caption-highlight-colour");
+  const colour = normalizeColour(input.value);
+  const label = $("caption-highlight-colour-value");
+  if (label) label.textContent = colour;
+  document.querySelectorAll(".colour-swatch").forEach((swatch) => {
+    const selected = normalizeColour(swatch.dataset.colour) === colour;
+    swatch.classList.toggle("is-selected", selected);
+    swatch.setAttribute("aria-pressed", String(selected));
+  });
+  const off = $("set-caption-highlight").value === "false" ||
+    $("set-captions").value === "off";
+  input.disabled = off;
+  document.querySelectorAll(".colour-swatch").forEach((swatch) => {
+    swatch.disabled = off;
+  });
+}
+
 function readSettings() {
   const num = (id, fallback, min, max) => {
     const n = Number($(id).value);
@@ -231,6 +257,11 @@ function readSettings() {
     max_height: Math.round(num("set-max-height", 720, 144, 4320)),
     captions: $("set-captions").value,
     caption_style: $("set-caption-style").value,
+    /* Karaoke captions: canonical payload names (backend aligns to these).
+       caption_highlight defaults on; colour defaults to yellow #FFD700. */
+    caption_highlight: $("set-caption-highlight").value !== "false",
+    caption_highlight_colour: normalizeColour(
+      $("set-caption-highlight-colour").value),
     motion: $("set-motion").value,
     volume_sensitivity: num("set-volume-sensitivity", 1.5, 1, 10),
     require_both_signals: $("set-require-both").value === "true",
@@ -247,9 +278,15 @@ function updateSettingsSummary() {
     `Up to ${s.top} clips`,
     `${s.max_height}p`,
     `Subtitles ${s.captions}${s.captions === "off" ? "" : ` (${s.caption_style})`}`,
+    s.captions === "off" ? "Karaoke highlight n/a"
+      : s.caption_highlight
+        ? `Karaoke highlight ${s.caption_highlight_colour}`
+        : "Karaoke highlight off",
     `Motion ${s.motion}`,
     s.require_both_signals ? "Volume must match chat" : "Volume fills slots",
-    `Retention bar ${s.retention_threshold}/100`,
+    s.captions === "off"
+      ? "Retention unverified (subtitles off)"
+      : `Retention bar ${s.retention_threshold}/100`,
   ];
   els.settingsSummary.replaceChildren(
     ...chips.map((text) => el("span", "sum-chip", text)));
@@ -432,6 +469,97 @@ const RETENTION_PARTS = [
   ["story", "Story"],
 ];
 
+/* Topic/context fields are additive and their names are not final yet, so
+   read several plausible spellings (string, or an object with label/reason). */
+const TOPIC_LABEL_KEYS = ["topic_label", "topic", "topic_name", "context_topic",
+  "context_label", "category"];
+const CONTEXT_REASON_KEYS = ["context_reason", "context", "context_summary",
+  "topic_context", "context_explanation", "topic_reason"];
+const CONTEXT_SCORE_KEYS = ["context_completeness", "context_completeness_score",
+  "completeness", "completeness_score", "context_score", "context",
+  "topic_context", "coherence"];
+
+const UNVERIFIED_NOTE =
+  "Retention unverified: speech and hook quality were not verified because " +
+  "no transcript was available, so the retention bar did not reject any " +
+  "moment. Clips are ranked by chat/volume signals only; enable platform " +
+  "captions or Whisper captions for retention scoring.";
+
+function isUnverified(item) {
+  return Boolean(item) && (item.retention_unverified === true ||
+    item.retention_verified === false || item.unverified === true);
+}
+
+/* The backend repeats the unverified explanation in quality_note and in
+   every clip's retention_reasons; it is shown once, in the banner only. */
+function isUnverifiedNote(text) {
+  return /retention[- ]unverified|not verified because no transcript|speech and hook quality were not verified|ranked by chat\/volume signals only/i
+    .test(String(text || ""));
+}
+
+function dedupeReasons(reasons, exclude) {
+  const seen = new Set();
+  return reasons.filter((reason) => {
+    const key = reason.toLowerCase();
+    if (seen.has(key) || isUnverifiedNote(reason)) return false;
+    if (exclude && key === exclude.toLowerCase()) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function firstString(source, keys) {
+  if (!source || typeof source !== "object") return "";
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (value && typeof value === "object") {
+      const nested = firstString(value,
+        ["label", "name", "title", "reason", "summary", "text"]);
+      if (nested) return nested;
+    }
+  }
+  return "";
+}
+
+function topicInfo(item) {
+  if (!item || typeof item !== "object") return { label: "", reason: "" };
+  const nested = [item.topic_context, item.context_info, item.retention]
+    .filter((v) => v && typeof v === "object");
+  let label = firstString(item, TOPIC_LABEL_KEYS.filter((k) => k !== "topic"));
+  if (!label && typeof item.topic === "string") label = item.topic.trim();
+  let reason = firstString(item,
+    CONTEXT_REASON_KEYS.filter((k) => k !== "context" && k !== "topic_context"));
+  if (!reason && typeof item.context === "string") reason = item.context.trim();
+  if (!reason && typeof item.topic_context === "string") reason = item.topic_context.trim();
+  [item.topic, item.context].forEach((obj) => {
+    if (!obj || typeof obj !== "object") return;
+    if (!label) label = firstString(obj, ["label", "name", "title"]);
+    const objReason = firstString(obj, ["reason", "summary", "explanation"]);
+    if (objReason) reason = objReason;
+  });
+  nested.forEach((obj) => {
+    if (!label) label = firstString(obj, TOPIC_LABEL_KEYS.concat(["label", "name"]));
+    if (!reason) reason = firstString(obj, CONTEXT_REASON_KEYS.concat(["reason", "summary"]));
+  });
+  if (reason && reason.toLowerCase() === label.toLowerCase()) reason = "";
+  return { label, reason };
+}
+
+/* Passed the bar but not cut (ranked below the clip limit) is a near-miss,
+   not a bar failure — however the backend chooses to flag it. */
+function isOverflow(item) {
+  if (!item || typeof item !== "object") return false;
+  if (item.overflow === true || item.is_overflow === true ||
+      item.near_miss === true || item.passed_but_overflow === true) return true;
+  const status = String(item.selection_status || item.selection || item.status || "")
+    .toLowerCase();
+  if (/overflow|near[-_ ]?miss|ranked below|below the top/.test(status)) return true;
+  if (item.retention_passed === true) return true;
+  return stringList(item.rejection_reasons)
+    .some((r) => /passed the retention bar but ranked below/i.test(r));
+}
+
 /* A 0–100 score, or null when the backend did not send a usable number. */
 function retentionScore(value) {
   if (value == null || value === "") return null;
@@ -447,11 +575,35 @@ function stringList(value, limit) {
     .slice(0, limit || value.length);
 }
 
-function breakdownRows(breakdown) {
-  if (!breakdown || typeof breakdown !== "object") return null;
+/* Context completeness may arrive as 0–1 or 0–100; normalise to 0–100. */
+function contextScore(value) {
+  if (value == null || value === "" || typeof value === "object") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return retentionScore(n > 0 && n <= 1 ? n * 100 : n);
+}
+
+function breakdownRows(item) {
+  const breakdown = item && typeof item === "object" &&
+      item.retention_breakdown && typeof item.retention_breakdown === "object"
+    ? item.retention_breakdown
+    : (item && typeof item === "object" ? item : null);
+  if (!breakdown) return null;
   const rows = RETENTION_PARTS
     .map(([key, label]) => ({ label, score: retentionScore(breakdown[key]) }))
     .filter((row) => row.score != null);
+  let context = null;
+  for (const key of CONTEXT_SCORE_KEYS) {
+    context = contextScore(breakdown[key]);
+    if (context != null) break;
+  }
+  if (context == null && breakdown !== item) {
+    for (const key of CONTEXT_SCORE_KEYS) {
+      context = contextScore(item[key]);
+      if (context != null) break;
+    }
+  }
+  if (context != null) rows.push({ label: "Context completeness", score: context });
   if (!rows.length) return null;
   const list = el("ul", "retention-bars");
   rows.forEach(({ label, score }) => {
@@ -473,7 +625,7 @@ function breakdownRows(breakdown) {
 
 /* Collapsible breakdown + transcript, shared by clips and rejected moments. */
 function retentionDetails(item) {
-  const bars = breakdownRows(item.retention_breakdown);
+  const bars = breakdownRows(item);
   const excerpt = typeof item.transcript_excerpt === "string"
     ? item.transcript_excerpt.trim() : "";
   if (!bars && !excerpt) return null;
@@ -497,14 +649,33 @@ function reasonList(reasons, className) {
   return list;
 }
 
+/* Topic label + one-line context reason, kept quiet: a small label and a
+   single muted line. Renders nothing when the backend sent neither. */
+function topicContextEl(item) {
+  const { label, reason } = topicInfo(item);
+  if (!label && !reason) return null;
+  const box = el("div", "topic-context");
+  if (label) {
+    const line = el("p", "topic-line");
+    line.append(el("span", "topic-label", "Topic"),
+      el("span", "topic-name", label));
+    box.appendChild(line);
+  }
+  if (reason) box.appendChild(el("p", "topic-reason", reason));
+  return box;
+}
+
 /* Compact retention block for a clip card. Renders nothing when the
-   backend sent no retention fields (older jobs / demo without scoring). */
+   backend sent no retention fields (older jobs / demo without scoring).
+   The unverified note is banner-only, so it never repeats per card. */
 function renderRetention(item) {
   const score = retentionScore(item.retention_score);
-  const reasons = stringList(item.retention_reasons, 3);
+  const topic = topicContextEl(item);
+  const reasons = dedupeReasons(stringList(item.retention_reasons),
+    topicInfo(item).reason).slice(0, 3);
   const hook = typeof item.hook_text === "string" ? item.hook_text.trim() : "";
   const details = retentionDetails(item);
-  if (score == null && !reasons.length && !hook && !details) return null;
+  if (score == null && !reasons.length && !hook && !details && !topic) return null;
 
   const box = el("section", "retention");
   box.setAttribute("aria-label", score != null
@@ -516,7 +687,7 @@ function renderRetention(item) {
     if (score != null) {
       head.appendChild(el("span", "retention-score", `${score}/100`));
     }
-    if (typeof item.retention_passed === "boolean") {
+    if (typeof item.retention_passed === "boolean" && !isUnverified(item)) {
       const pill = el("span", "status-pill",
         item.retention_passed ? "Passed the bar" : "Below the bar");
       pill.dataset.tone = item.retention_passed ? "ok" : "warn";
@@ -524,6 +695,8 @@ function renderRetention(item) {
     }
     box.appendChild(head);
   }
+
+  if (topic) box.appendChild(topic);
 
   if (hook) {
     const hookEl = el("p", "retention-hook");
@@ -539,31 +712,73 @@ function renderRetention(item) {
   return box;
 }
 
-function renderEmptyState(qualityNote, rejectedCount, spikeCount) {
-  const retentionEmpty = Boolean(qualityNote) || rejectedCount > 0;
-  if (!retentionEmpty) {
-    els.emptyHeading.textContent = spikeCount ? "No clips to show" : "No spikes found";
-    els.emptyText.textContent = spikeCount
-      ? "Moments were detected, but no clips came back for this job. Try running it again."
-      : "Nothing crossed the current threshold. Try lowering the spike multiplier or the " +
-        "minimum messages in clip settings, then run it again.";
-    els.emptyGuidance.hidden = true;
-    els.emptyGuidance.textContent = "";
-    return;
+/* Empty state must say which thing actually happened: no spikes at all,
+   spikes rejected by the bar, passed-but-overflow, or unverified (no
+   transcript, so the bar never ran). A quality_note alone proves none of
+   these — in particular the unverified note also arrives with no spikes. */
+function renderEmptyState(info) {
+  const { qualityNote, rejected, spikeCount, unverified, outcome } = info;
+  const overflow = rejected.filter(isOverflow);
+  const failed = rejected.filter((item) => !isOverflow(item) && !isUnverified(item));
+  const barRejected = failed.length > 0 ||
+    /no moment.*passed the retention bar|rejected by the retention bar/i.test(qualityNote);
+  let heading, text, guidance, focusId = "set-multiplier";
+
+  if (outcome === "strict_no_chat") {
+    heading = "No clips — volume must match chat";
+    text = qualityNote ||
+      "Strict mode is on and there was no chat spike for a volume peak " +
+      "to match, so volume-only moments were not cut.";
+    guidance = "Turn strict mode off in clip settings to cut volume-only " +
+      "clips, or use a VOD with chat replay.";
+    focusId = "set-require-both";
+  } else if (rejected.length && overflow.length === rejected.length) {
+    heading = "Passed moments were not cut";
+    text = "Every candidate below passed the retention bar but ranked below " +
+      "the clip limit, so none was cut. They are near-misses, not failures.";
+    guidance = "Raise Maximum clips in clip settings to cut them.";
+    focusId = "set-top";
+  } else if (barRejected) {
+    heading = "No clips passed the retention bar";
+    text = "Moments were found, but none looked strong enough to hold a " +
+      "viewer's attention, so nothing was cut rather than showing weak clips.";
+    guidance = "Try a VOD with chat replay, or a stretch where the streamer " +
+      "is talking on mic — quiet or music-only sections rarely retain viewers." +
+      (rejected.length
+        ? " The moments below show why each candidate fell short" +
+          (overflow.length ? ", and which ones passed but overflowed." : ".")
+        : "") +
+      " You can lower the retention bar in clip settings if you want the " +
+      "best available anyway.";
+    focusId = "set-retention-threshold";
+  } else if (unverified && (spikeCount > 0 || rejected.length > 0)) {
+    heading = "No clips cut — retention unverified";
+    text = "Moments were detected, but with no transcript the retention bar " +
+      "could not be applied, so nothing here was rejected by it.";
+    guidance = "Enable platform captions or Whisper captions for retention " +
+      "scoring, then run it again.";
+    focusId = "set-captions";
+  } else if (spikeCount > 0) {
+    heading = "No clips to show";
+    text = "Moments were detected, but no clips came back for this job. " +
+      "Try running it again.";
+    guidance = "";
+  } else {
+    heading = unverified ? "No spikes found — retention unverified" : "No spikes found";
+    text = "Nothing crossed the current spike threshold, so there was " +
+      "nothing to score or cut." +
+      (unverified
+        ? " The retention bar also could not run without a transcript."
+        : "");
+    guidance = "Try lowering the spike multiplier or the minimum messages " +
+      "in clip settings, then run it again.";
   }
-  /* Honest empty state: candidates existed, none was worth posting. */
-  els.emptyHeading.textContent = "No clips passed the retention bar";
-  els.emptyText.textContent = qualityNote ||
-    "Moments were found, but none looked strong enough to hold a viewer's attention, " +
-    "so nothing was cut rather than showing weak clips.";
-  els.emptyGuidance.hidden = false;
-  els.emptyGuidance.textContent =
-    "Try a VOD with chat replay, or a stretch where the streamer is talking on mic — " +
-    "quiet or music-only sections rarely retain viewers." +
-    (rejectedCount
-      ? " The rejected moments below show why each candidate fell short."
-      : "") +
-    " You can lower the retention bar in clip settings if you want the best available anyway.";
+
+  els.emptyHeading.textContent = heading;
+  els.emptyText.textContent = text;
+  els.emptyGuidance.hidden = !guidance;
+  els.emptyGuidance.textContent = guidance;
+  els.emptySettingsBtn.dataset.focusTarget = focusId;
 }
 
 function renderRejected(rejected) {
@@ -573,31 +788,74 @@ function renderRejected(rejected) {
     els.rejectedList.replaceChildren();
     return;
   }
-  els.rejectedCount.textContent =
-    `${rejected.length} moment${rejected.length === 1 ? "" : "s"} not cut`;
+  const overflowCount = rejected.filter(isOverflow).length;
+  const failedCount = rejected.filter(
+    (item) => !isOverflow(item) && !isUnverified(item)).length;
+  const unverifiedCount = rejected.filter(
+    (item) => !isOverflow(item) && isUnverified(item)).length;
+
+  if (els.rejectedHeading) {
+    els.rejectedHeading.textContent =
+      overflowCount === rejected.length ? "Near misses — passed, not cut"
+      : failedCount === rejected.length ? "Rejected moments"
+      : "Moments not cut";
+  }
+  if (els.rejectedNote) {
+    els.rejectedNote.textContent =
+      overflowCount === rejected.length
+        ? "These passed the retention bar but ranked below the clip limit, " +
+          "so they were not cut. They are near-misses, not bar failures."
+      : overflowCount
+        ? "Some of these did not clear the retention bar; the ones labelled " +
+          "\u201cPassed — overflow\u201d cleared it but ranked below the clip limit. " +
+          "There is no video for any of them."
+        : unverifiedCount === rejected.length
+          ? "Retention was unverified for these (no transcript), so the bar " +
+            "did not reject them. There is no video for them."
+          : "These candidates were found but not cut — they did not clear " +
+            "the retention bar, so there is no video for them.";
+  }
+  const countBits = [`${rejected.length} moment${rejected.length === 1 ? "" : "s"} not cut`];
+  if (overflowCount) countBits.push(`${overflowCount} passed (overflow)`);
+  if (failedCount) countBits.push(`${failedCount} below the bar`);
+  if (unverifiedCount) countBits.push(`${unverifiedCount} unverified`);
+  els.rejectedCount.textContent = countBits.join(" \u00b7 ");
 
   els.rejectedList.replaceChildren(...rejected.map((item) => {
     const li = el("li", "rejected-item");
+    const overflow = isOverflow(item);
+    if (overflow) li.dataset.overflow = "true";
+    li.dataset.status = overflow ? "passed_overflow"
+      : isUnverified(item) ? "unverified" : "below_bar";
 
     const head = el("div", "rejected-item-head");
     const when = item.peak_time != null
       ? `Peak ${fmtTime(item.peak_time)}` : "Candidate moment";
     const window = item.clip_start != null && item.clip_end != null
-      ? ` · ${fmtTime(item.clip_start)}–${fmtTime(item.clip_end)}` : "";
+      ? ` \u00b7 ${fmtTime(item.clip_start)}\u2013${fmtTime(item.clip_end)}` : "";
     head.appendChild(el("span", "rejected-time", when + window));
 
     const tier = Number(item.tier) || null;
     if (tier || item.priority_label) {
       const label = tier
-        ? `Tier ${tier} · ${item.priority_label || TIER_DEFAULTS[tier] || ""}`.trim()
+        ? `Tier ${tier} \u00b7 ${item.priority_label || TIER_DEFAULTS[tier] || ""}`.trim()
         : String(item.priority_label);
       head.appendChild(el("span",
         `tier-chip${tier ? ` tier-${tier}` : ""}`, label));
     }
+    const pill = el("span", "status-pill",
+      overflow ? "Passed \u2014 overflow"
+      : isUnverified(item) ? "Unverified"
+      : "Below the bar");
+    pill.dataset.tone = overflow ? "ok" : "warn";
+    head.appendChild(pill);
     const score = retentionScore(item.retention_score);
     head.appendChild(el("span", "rejected-score",
       score != null ? `Retention ${score}/100` : "Not scored"));
     li.appendChild(head);
+
+    const topic = topicContextEl(item);
+    if (topic) li.appendChild(topic);
 
     const hook = typeof item.hook_text === "string" ? item.hook_text.trim() : "";
     if (hook) {
@@ -608,11 +866,15 @@ function renderRejected(rejected) {
       li.appendChild(hookEl);
     }
 
-    const why = reasonList(
+    let reasons = dedupeReasons(
       stringList(item.rejection_reasons).length
         ? stringList(item.rejection_reasons)
         : stringList(item.retention_reasons),
-      "rejection-reasons");
+      topicInfo(item).reason);
+    if (overflow && !reasons.length) {
+      reasons = ["Passed the retention bar but ranked below the clip limit."];
+    }
+    const why = reasonList(reasons, "rejection-reasons");
     if (why) li.appendChild(why);
 
     const excerpt = typeof item.transcript_excerpt === "string"
@@ -625,7 +887,7 @@ function renderRejected(rejected) {
       li.appendChild(quote);
     }
 
-    const bars = breakdownRows(item.retention_breakdown);
+    const bars = breakdownRows(item);
     if (bars) {
       const details = el("details", "retention-details");
       details.append(el("summary", null, "Score breakdown"), bars);
@@ -645,17 +907,39 @@ function renderResults(job) {
   const qualityNote = typeof job.quality_note === "string"
     ? job.quality_note.trim() : "";
 
+  /* Unverified may be flagged at job level and/or per clip/rejected item.
+     However it arrives, the explanation is shown once, in the banner. */
+  const unverifiedClips = clips.filter(isUnverified).length;
+  const unverified = isUnverified(job) || unverifiedClips > 0 ||
+    rejected.some(isUnverified) || spikes.some(isUnverified) ||
+    isUnverifiedNote(qualityNote);
+  const overflowCount = rejected.filter(isOverflow).length;
+  const failedCount = rejected.filter(
+    (item) => !isOverflow(item) && !isUnverified(item)).length;
+  const outcome = typeof job.retention_outcome === "string"
+    ? job.retention_outcome : "";
+
   els.results.hidden = false;
   els.resultsDemoTag.hidden = !isDemo;
   if (els.resultsCount) {
-    const rejectedBit = rejected.length
-      ? ` · ${rejected.length} moment${rejected.length === 1 ? "" : "s"} rejected`
-      : "";
+    const bits = [];
+    if (overflowCount) bits.push(`${overflowCount} passed but overflowed`);
+    if (failedCount) bits.push(`${failedCount} rejected by the bar`);
+    if (!overflowCount && !failedCount && rejected.length) {
+      bits.push(`${rejected.length} moment${rejected.length === 1 ? "" : "s"} not cut`);
+    }
+    const rejectedBit = bits.length ? ` \u00b7 ${bits.join(" \u00b7 ")}` : "";
     els.resultsCount.textContent = clips.length
-      ? `${clips.length} clip${clips.length === 1 ? "" : "s"} · ranked chat + volume first, then chat, then volume${rejectedBit}`
-      : rejected.length
+      ? `${clips.length} clip${clips.length === 1 ? "" : "s"} \u00b7 ranked chat + volume first, then chat, then volume${rejectedBit}`
+      : failedCount
         ? `0 clips passed the retention bar${rejectedBit}`
-        : "";
+        : rejected.length
+          ? `0 clips cut${rejectedBit}`
+          : outcome === "strict_no_chat"
+            ? "0 clips \u00b7 strict mode: volume must match chat"
+            : unverified && outcome !== "no_candidates"
+              ? "0 clips \u00b7 retention unverified"
+              : "";
   }
 
   const banner = sourceBannerText(job);
@@ -664,15 +948,35 @@ function renderResults(job) {
     el("strong", null, banner.strong),
     document.createTextNode(banner.rest));
 
-  /* Quality note sits above the clips when some passed; when none did it
-     becomes the empty state's main message instead (no duplication). */
+  /* One banner for the unverified explanation and/or the quality note.
+     Per-clip copies are filtered out in renderRetention/renderRejected,
+     and the empty state summarises instead of repeating this text. */
   if (els.qualityNote) {
-    els.qualityNote.hidden = !(qualityNote && clips.length);
-    els.qualityNote.textContent = qualityNote && clips.length ? qualityNote : "";
+    const parts = [];
+    /* With no clips, the empty state carries the explanation; repeating
+       it in a banner above would be the duplication this replaces. */
+    if (unverified && clips.length) {
+      let note = isUnverifiedNote(qualityNote) ? qualityNote : UNVERIFIED_NOTE;
+      if (clips.length && unverifiedClips > 0 && unverifiedClips < clips.length) {
+        note = `Some clips are retention-unverified. ${note}`;
+      }
+      parts.push(note);
+    }
+    if (clips.length && qualityNote && !isUnverifiedNote(qualityNote) &&
+        !parts.some((part) => part.includes(qualityNote))) {
+      parts.push(qualityNote);
+    }
+    els.qualityNote.hidden = !parts.length;
+    els.qualityNote.textContent = parts.join(" ");
+    els.qualityNote.dataset.unverified = unverified ? "true" : "false";
   }
 
   els.emptyState.hidden = clips.length > 0;
-  if (!clips.length) renderEmptyState(qualityNote, rejected.length, spikes.length);
+  if (!clips.length) {
+    renderEmptyState({
+      qualityNote, rejected, spikeCount: spikes.length, unverified, outcome,
+    });
+  }
 
   renderRejected(rejected);
 
@@ -1259,17 +1563,36 @@ els.retryBtn.addEventListener("click", () => {
 els.emptySettingsBtn.addEventListener("click", () => {
   els.settingsPanel.open = true;
   els.settingsPanel.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
-  $("set-multiplier").focus({ preventScroll: true });
+  const target = $(els.emptySettingsBtn.dataset.focusTarget || "set-multiplier");
+  if (target) target.focus({ preventScroll: true });
+});
+
+document.querySelectorAll(".colour-swatch").forEach((swatch) => {
+  swatch.addEventListener("click", () => {
+    $("set-caption-highlight-colour").value =
+      normalizeColour(swatch.dataset.colour).toLowerCase();
+    syncHighlightColour();
+    updateSettingsSummary();
+  });
 });
 
 ["set-before", "set-after", "set-multiplier", "set-min-msgs", "set-top", "set-max-height",
- "set-captions", "set-caption-style", "set-motion", "set-volume-sensitivity", "set-require-both"]
+ "set-captions", "set-caption-style", "set-caption-highlight",
+ "set-caption-highlight-colour", "set-motion", "set-volume-sensitivity",
+ "set-require-both", "set-retention-threshold"]
   .forEach((id) => {
-    $(id).addEventListener("input", updateSettingsSummary);
-    $(id).addEventListener("change", updateSettingsSummary);
+    $(id).addEventListener("input", () => {
+      syncHighlightColour();
+      updateSettingsSummary();
+    });
+    $(id).addEventListener("change", () => {
+      syncHighlightColour();
+      updateSettingsSummary();
+    });
   });
 document.querySelectorAll('input[name="mode"]')
   .forEach((input) => input.addEventListener("change", updateSettingsSummary));
 
+syncHighlightColour();
 updateSettingsSummary();
 loadHealth();

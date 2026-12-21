@@ -454,13 +454,24 @@ main { display: grid; gap: 2.2rem; padding: 2.4rem 0 1rem; }
 }
 .clip-badges {
   position: absolute; top: 0.65rem; left: 0.65rem; right: 0.65rem; z-index: 4;
-  display: flex; justify-content: space-between; align-items: flex-start; gap: 0.4rem;
-  pointer-events: none;
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 0.35rem;
+  pointer-events: none; min-width: 0;
 }
-.clip-badges .tier-chip { background: rgba(10, 10, 11, 0.66); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.clip-badges .tier-chip {
+  background: rgba(10, 10, 11, 0.66); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  /* Two-column cards are ~150px wide on phones: the tier label must be
+     allowed to shrink/wrap instead of pushing the score chip off-card. */
+  white-space: normal; overflow-wrap: anywhere; line-height: 1.3;
+  min-width: 0; max-width: 100%; flex: 0 1 auto;
+}
 .clip-badges .tier-1 { background: var(--accent-strong); }
+.clip-badges .score-chip {
+  white-space: normal; overflow-wrap: anywhere; line-height: 1.3;
+  min-width: 0; max-width: 100%; flex: 0 1 auto; text-align: center;
+}
 .score-chip {
   font-size: 0.7rem; font-weight: 650; color: var(--text); white-space: nowrap;
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto;
   background: rgba(10, 10, 11, 0.66); border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 999px; padding: 0.24rem 0.6rem;
   backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
@@ -593,6 +604,22 @@ main { display: grid; gap: 2.2rem; padding: 2.4rem 0 1rem; }
   font-size: 1rem; font-weight: 750; letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
+.topic-context { display: grid; gap: 0.15rem; min-width: 0; }
+.topic-line {
+  margin: 0; display: flex; align-items: baseline; gap: 0.5rem;
+  flex-wrap: wrap; min-width: 0; font-size: 0.88rem;
+}
+.topic-label {
+  font-size: 0.65rem; font-weight: 650; color: var(--text-faint);
+  text-transform: uppercase; letter-spacing: 0.08em; flex: none;
+}
+.topic-name { font-weight: 650; overflow-wrap: anywhere; min-width: 0; }
+.topic-reason {
+  margin: 0; font-size: 0.84rem; color: var(--text-muted);
+  overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .retention-hook { margin: 0; font-size: 0.88rem; font-weight: 600; overflow-wrap: anywhere; }
 .retention-hook-label, .transcript-label {
   display: block; font-size: 0.65rem; font-weight: 650; color: var(--text-faint);
@@ -665,6 +692,38 @@ main { display: grid; gap: 2.2rem; padding: 2.4rem 0 1rem; }
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .rejected-item .retention-fill { background: var(--amber); }
+.rejected-item[data-overflow="true"] .retention-fill { background: var(--ok); }
+.rejected-item-head .tier-chip, .rejected-item-head .status-pill,
+.retention-head .status-pill, .clip-title .status-pill {
+  max-width: 100%; min-width: 0; white-space: normal;
+  overflow-wrap: anywhere; line-height: 1.3;
+}
+
+/* Karaoke highlight colour: quiet swatches + native colour input */
+.colour-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; min-width: 0; }
+.colour-presets { display: inline-flex; gap: 0.4rem; flex-wrap: wrap; }
+.colour-swatch {
+  width: 26px; height: 26px; flex: none; cursor: pointer; padding: 0;
+  border-radius: 50%; background: var(--swatch);
+  border: 1px solid var(--border-strong);
+  transition: transform var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast);
+}
+.colour-swatch:hover:not([disabled]) { transform: scale(1.08); }
+.colour-swatch.is-selected { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--text-muted); }
+.colour-swatch[disabled] { opacity: 0.35; cursor: not-allowed; }
+.field input[type="color"] {
+  width: 42px; height: 32px; flex: none; padding: 2px; cursor: pointer;
+  background: var(--surface-inset); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small); color-scheme: dark;
+}
+.field input[type="color"][disabled] { opacity: 0.35; cursor: not-allowed; }
+.colour-value {
+  font-size: 0.82rem; font-weight: 600; color: var(--text-muted);
+  font-variant-numeric: tabular-nums; letter-spacing: 0.02em;
+}
+/* Passed the bar but not selected is a near-miss, not a failure. */
+.rejected-item[data-status="passed_overflow"] .retention-fill { background: var(--accent); }
+.rejected-item[data-status="passed_overflow"] .rejection-reasons li { border-left-color: rgba(139, 124, 246, 0.55); }
 
 .site-footer { padding: 1.8rem 0 2.8rem; color: var(--text-faint); font-size: 0.85rem; border-top: 1px solid var(--border); margin-top: 1rem; }
 .site-footer p { margin: 0; }
@@ -747,6 +806,14 @@ main { display: grid; gap: 2.2rem; padding: 2.4rem 0 1rem; }
   .clip-overlay-meta .ov-title { font-size: 0.86rem; }
   .platform-badge { max-width: 36%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tier-legend { gap: 0.5rem 1rem; }
+  /* 360–430px: stack clip badges, shrink them, keep both on-card. */
+  .clip-badges { top: 0.5rem; left: 0.5rem; right: 0.5rem; flex-direction: column; align-items: flex-start; }
+  .clip-badges .tier-chip, .clip-badges .score-chip { font-size: 0.6rem; padding: 0.18rem 0.5rem; }
+  .clip-overlay-meta { right: 2.8rem; left: 0.65rem; }
+  .rejected-score { margin-left: 0; }
+  .retention-head { gap: 0.4rem; }
+  .health { gap: 0.3rem; }
+  .health li { padding: 0.22rem 0.5rem; }
 }
 
 /* ---------- Reduced motion ---------- */

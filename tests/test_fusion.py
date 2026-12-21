@@ -98,7 +98,7 @@ class TestTiers(unittest.TestCase):
             [c.combined_score for c in clips], [5.0, 3.0, 8.0, 2.0]
         )
 
-    def test_max_clips_fills_tiers_in_order(self):
+    def test_max_clips_fair_pool_guarantees_tier_slots(self):
         both = chat_window(100, 3.0, n=1)
         chat_a = chat_window(300, 5.0, n=2)
         chat_b = chat_window(500, 4.0, n=3)
@@ -111,14 +111,21 @@ class TestTiers(unittest.TestCase):
         self.assertEqual(
             [c.tier for c in fuse_spikes(chats, audios)], [1, 2, 2, 3, 3]
         )
+        # Fair pool: a 3-candidate cap guarantees each present tier a
+        # slot (loudest volume-only included) instead of chat filling
+        # the pool before tier 3 is ever scored.
         capped = fuse_spikes(chats, audios, max_clips=3)
         self.assertEqual(
-            [c.window.id for c in capped], [both.id, chat_a.id, chat_b.id]
+            [c.window.id for c in capped], [both.id, chat_a.id, audios[1].id]
         )
-        # One more slot reaches into tier 3 (loudest volume-only first).
+        self.assertEqual([c.tier for c in capped], [1, 2, 3])
         capped4 = fuse_spikes(chats, audios, max_clips=4)
-        self.assertEqual(capped4[-1].window.id, audios[1].id)
         self.assertEqual(capped4[-1].tier, 3)
+        self.assertIn(audios[1].id, [c.window.id for c in capped4])
+        # Legacy strict tier filling remains available explicitly.
+        legacy = fuse_spikes(chats, audios, max_clips=3, fair_pool=False)
+        self.assertEqual(
+            [c.window.id for c in legacy], [both.id, chat_a.id, chat_b.id])
         self.assertEqual(fuse_spikes(chats, audios, max_clips=0), [])
         self.assertEqual(len(fuse_spikes(chats, audios, max_clips=99)), 5)
 
@@ -301,6 +308,31 @@ class TestRankingAndScoring(unittest.TestCase):
         self.assertEqual(clip.tier, 2)
         self.assertEqual(clip.priority_label, "Chat only")
         self.assertEqual(clip.source, "chat")
+
+
+class TestFairPoolStarvation(unittest.TestCase):
+    def test_twenty_chat_spikes_do_not_starve_tier3(self):
+        chats = [chat_window(1000 + i * 100, 5.0, n=i + 1) for i in range(20)]
+        audios = [audio_window(50000 + i * 100, 9.0, n=i + 1)
+                  for i in range(10)]
+        pool = fuse_spikes(chats, audios, max_clips=20)
+        tiers = [c.tier for c in pool]
+        self.assertEqual(len(pool), 20)
+        # Chat-only + volume-only shares renormalise to 12/8.
+        self.assertEqual(tiers.count(3), 8)
+        self.assertEqual(tiers.count(2), 12)
+        # Pool stays tier-ordered; best volume-only moments are kept.
+        self.assertEqual(tiers, sorted(tiers))
+
+    def test_fair_pool_with_all_tiers_and_unused_share(self):
+        chats = [chat_window(100 + i * 100, 5.0, n=i + 1) for i in range(30)]
+        matched = [audio_window(102, 3.0, n=1)]  # one tier-1 clip only
+        far = [audio_window(50000 + i * 100, 9.0, n=i + 2) for i in range(10)]
+        pool = fuse_spikes(chats, matched + far, max_clips=20)
+        tiers = [c.tier for c in pool]
+        self.assertEqual(len(pool), 20)
+        self.assertEqual(tiers.count(1), 1)   # unused tier-1 share flows on
+        self.assertGreaterEqual(tiers.count(3), 5)  # tier-3 guarantee
 
 
 if __name__ == "__main__":

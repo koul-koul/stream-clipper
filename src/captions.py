@@ -55,6 +55,10 @@ __all__ = [
     "write_vtt",
     "build_ass",
     "escape_ass_text",
+    "highlight_colour_to_ass",
+    "normalise_highlight_colour",
+    "DEFAULT_HIGHLIGHT_COLOUR",
+    "HIGHLIGHT_COLOUR_PRESETS",
     "transcribe_audio",
 ]
 
@@ -379,6 +383,67 @@ _STYLES = {
 _MAX_WORDS_PER_PHRASE = 5
 
 
+# Built-in karaoke highlight: amber-yellow, the Twitch-clip look. This is
+# the default for the whole pipeline (webapp settings -> clipper ->
+# build_ass); a user colour overrides it, an invalid one falls back to it.
+DEFAULT_HIGHLIGHT_COLOUR = "#FFD700"
+
+HIGHLIGHT_COLOUR_PRESETS = {
+    "yellow": "#FFD700",
+    "amber": "#FFD700",
+    "gold": "#FFD700",
+    "orange": "#FF8C00",
+    "red": "#FF3B30",
+    "pink": "#FF5DA2",
+    "magenta": "#FF00FF",
+    "purple": "#B388FF",
+    "blue": "#4DA3FF",
+    "cyan": "#00E5FF",
+    "green": "#3DFF73",
+    "lime": "#B6FF00",
+    "white": "#FFFFFF",
+}
+
+_HEX_COLOUR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+
+
+def normalise_highlight_colour(value) -> str:
+    """Normalise a user highlight colour to ``#RRGGBB`` (uppercase).
+
+    Accepts ``#RRGGBB`` / ``RRGGBB`` hex and named presets
+    (``HIGHLIGHT_COLOUR_PRESETS``). Anything else -- wrong type, bad
+    hex, unknown name, empty -- falls back safely to the yellow
+    default instead of failing the job or emitting a broken ASS style.
+    """
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in HIGHLIGHT_COLOUR_PRESETS:
+            return HIGHLIGHT_COLOUR_PRESETS[text]
+        match = _HEX_COLOUR_RE.match(text)
+        if match:
+            return "#" + match.group(1).upper()
+    return DEFAULT_HIGHLIGHT_COLOUR
+
+
+def highlight_colour_to_ass(value) -> str:
+    """Convert a highlight colour to ASS ``&HAABBGGRR`` (alpha 00).
+
+    ASS stores blue/green/red, the reverse of web hex: ``#FFD700``
+    (amber-yellow) -> ``&H0000D7FF``. Invalid input falls back to the
+    yellow default via :func:`normalise_highlight_colour`.
+    """
+    hex_colour = normalise_highlight_colour(value)
+    red, green, blue = hex_colour[1:3], hex_colour[3:5], hex_colour[5:7]
+    return f"&H00{blue}{green}{red}".upper()
+
+
+# US-spelling aliases.
+normalise_highlight_color = normalise_highlight_colour
+highlight_color_to_ass = highlight_colour_to_ass
+DEFAULT_HIGHLIGHT_COLOR = DEFAULT_HIGHLIGHT_COLOUR
+HIGHLIGHT_COLOR_PRESETS = HIGHLIGHT_COLOUR_PRESETS
+
+
 def build_ass(
     cues: Sequence[Cue],
     style: str = "bold",
@@ -386,6 +451,8 @@ def build_ass(
     height: int = 1920,
     highlight_words: bool = True,
     font_name: str = DEFAULT_FONT,
+    highlight_color: Optional[str] = None,
+    highlight_colour: Optional[str] = None,
 ) -> str:
     """Build an ASS subtitle document for burning into a vertical clip.
 
@@ -395,9 +462,15 @@ def build_ass(
     over gameplay. ``style`` is ``"bold"`` (large, heavy outline, amber word
     highlight) or ``"minimal"`` (smaller, lighter, soft-blue highlight).
 
-    When a cue has word timings and ``highlight_words`` is true, words light up
-    one by one via ASS karaoke ``\\k`` tags (highlight colour = the style's
-    PrimaryColour, not-yet-spoken words use SecondaryColour). Cues without word
+    When a cue has word timings and ``highlight_words`` is true (the
+    default), words light up one by one via ASS karaoke ``\\k`` tags:
+    the currently-spoken word takes the highlight colour (the style's
+    PrimaryColour; amber-yellow ``#FFD700`` for ``"bold"``), words not
+    yet spoken use SecondaryColour. ``highlight_color`` (alias
+    ``highlight_colour``) overrides that colour: ``#RRGGBB`` hex or a
+    named preset (see ``HIGHLIGHT_COLOUR_PRESETS``); invalid values
+    fall back to yellow. ``highlight_words=False`` disables karaoke
+    entirely (plain phrase, no ``\\k`` tags). Cues without word
     timings render as a plain phrase in the base colour. Burn with FFmpeg's
     ``subtitles=`` filter (requires libass); combine with motion graphics via
     ``motion.merge_ass`` or by chaining two ``subtitles=`` filters.
@@ -415,6 +488,11 @@ def build_ass(
     if width <= 0 or height <= 0:
         raise ValueError("width and height must be positive")
     cfg = _STYLES[style]
+    requested_colour = highlight_color if highlight_color is not None else highlight_colour
+    # None keeps the style's own highlight (bold = yellow default);
+    # any supplied value is validated, invalid -> yellow fallback.
+    highlight_ass = (cfg["highlight_colour"] if requested_colour is None
+                     else highlight_colour_to_ass(requested_colour))
     font_size = max(12, round(width * cfg["font_size_ratio"]))
     outline = max(1.0, width * cfg["outline_ratio"])
     shadow = max(0.0, width * cfg["shadow_ratio"])
@@ -446,7 +524,7 @@ def build_ass(
         "MarginL, MarginR, MarginV, Encoding",
         # Karaoke style: Primary = already-spoken (highlighted) word colour,
         # Secondary = not-yet-spoken colour.
-        style_line("Caption", cfg["highlight_colour"], cfg["base_colour"]),
+        style_line("Caption", highlight_ass, cfg["base_colour"]),
         # Phrase style: everything in the base colour, no karaoke sweep.
         style_line("CaptionPhrase", cfg["base_colour"], cfg["base_colour"]),
         "",

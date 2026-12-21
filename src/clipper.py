@@ -10,10 +10,15 @@ from .detect_spikes import SpikeWindow
 from .post_caption import generate_post_caption
 
 try:
-    from .captions import build_ass, slice_cues, write_srt, write_vtt
+    from .captions import (
+        DEFAULT_HIGHLIGHT_COLOUR, build_ass, normalise_highlight_colour,
+        slice_cues, write_srt, write_vtt,
+    )
     from .motion import build_motion_ass, merge_ass, progress_bar_filter, punch_in_filter
 except ImportError:  # captions/motion optional at import time
     build_ass = slice_cues = write_srt = write_vtt = None  # type: ignore
+    DEFAULT_HIGHLIGHT_COLOUR = "#FFD700"  # type: ignore
+    normalise_highlight_colour = lambda v: DEFAULT_HIGHLIGHT_COLOUR  # type: ignore
     build_motion_ass = merge_ass = progress_bar_filter = punch_in_filter = None  # type: ignore
 
 
@@ -122,6 +127,8 @@ def build_review_queue(
     caption_cues: list | None = None,
     captions_status: str = "none",
     caption_style: str = "bold",
+    caption_highlight: bool = True,
+    caption_highlight_color: str = DEFAULT_HIGHLIGHT_COLOUR,
     motion: str = "subtle",
     source_title: str = "",
     streamer: str = "",
@@ -134,8 +141,16 @@ def build_review_queue(
     scores per window id; caption_cues are full-VOD speech cues sliced per
     clip and burned in with word highlighting, plus .srt/.vtt sidecars;
     motion is off|subtle|bold (hook card, spike badge, progress bar,
-    punch-in zoom). Defaults keep plain CLI behaviour.
+    punch-in zoom). Word-by-word karaoke captions are on by default:
+    the currently-spoken word is highlighted amber-yellow
+    (``caption_highlight_color="#FFD700"``; hex or named preset,
+    invalid values fall back to yellow) and
+    ``caption_highlight=False`` turns the highlight off (plain
+    phrases, no karaoke tags). Retention/topic fields in
+    ``retention_by_id`` pass through to the queue unchanged, including
+    additive fields added later.
     """
+    caption_highlight_color = normalise_highlight_colour(caption_highlight_color)
     output_dir.mkdir(parents=True, exist_ok=True)
     queue: List[Dict[str, Any]] = []
 
@@ -151,7 +166,10 @@ def build_review_queue(
         if caption_cues and slice_cues is not None:
             clip_cues = slice_cues(caption_cues, window.clip_start, window.clip_end)
             if clip_cues:
-                ass_docs.append(build_ass(clip_cues, style=caption_style))
+                ass_docs.append(build_ass(
+                    clip_cues, style=caption_style,
+                    highlight_words=bool(caption_highlight),
+                    highlight_color=caption_highlight_color))
         if motion in ("subtle", "bold") and build_motion_ass is not None:
             label = fused.get("priority_label") or (
                 "Volume spike" if getattr(window, "source", "chat") == "audio" else "Chat spike")
@@ -218,17 +236,20 @@ def build_review_queue(
                    if k in fused},
                 "source": fused.get("source", getattr(window, "source", "chat")),
                 "captions_status": captions_status if clip_cues else "none",
+                "caption_highlight": bool(caption_highlight),
+                "caption_highlight_color": caption_highlight_color,
                 "srt_filename": srt_name,
                 "vtt_filename": vtt_name,
                 "motion": motion,
                 "duration": round(duration, 2),
-                **{k: retention[k] for k in
-                   ("retention_score", "retention_breakdown", "retention_passed",
-                    "retention_threshold", "retention_reasons",
-                    "rejection_reasons", "hook_text", "transcript_excerpt",
-                    "word_count", "words_per_second", "unique_ratio",
-                    "retention_unverified", "window_refinement")
-                   if k in retention},
+                # All retention fields pass through unchanged, including
+                # additive topic/context fields (topic_label,
+                # context_reason, ...) -- no whitelist to fall behind.
+                **retention,
+                # Any extra fused fields likewise, without overwriting.
+                **{k: v for k, v in fused.items()
+                   if k not in ("id", "peak_time", "clip_start", "clip_end",
+                                "source")},
             }
         )
 

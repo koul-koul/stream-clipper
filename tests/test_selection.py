@@ -1,10 +1,11 @@
 """Retention-first selection integration tests (src/selection.py)."""
 
 import unittest
+from unittest import mock
 
 from src.captions import Cue
 from src.detect_spikes import SpikeWindow
-from src.selection import evaluate_candidates
+from src.selection import allocate_candidate_pool, evaluate_candidates
 
 
 def _win(wid, peak, source="audio", multiplier=6.0):
@@ -109,6 +110,212 @@ class TestSelection(unittest.TestCase):
         self.assertTrue(selected, "transcript proposal should be selected")
         self.assertEqual(selected[0].source, "transcript")
         self.assertTrue(retention[selected[0].id]["retention_passed"])
+
+
+class TestCoverageDedupeAndPassthrough(unittest.TestCase):
+    def _fused(self, windows):
+        return {w.id: {"signals": ["volume"], "tier": 3,
+                       "priority_label": "Volume only", "chat_score": 0.0,
+                       "volume_score": w.multiplier,
+                       "combined_score": w.multiplier,
+                       "audio_peak_time": w.peak_time, "source": "audio"}
+                for w in windows}
+
+    def test_untranscribed_candidate_not_vetoed_as_low_speech(self):
+        # Story at 500 was transcribed and passes; candidate at 900 was
+        # outside the transcribed spans. It must be flagged unverified
+        # and may fill a slot -- not rejected for "low speech".
+        windows = [_win("audio-001-500s", 500.0, multiplier=3.0),
+                   _win("audio-002-900s", 900.0, multiplier=9.0)]
+        selected, retention, rejected, note = evaluate_candidates(
+            windows, self._fused(windows), _cues(490, STORY), "audio",
+            1000.0, top=5, threshold=45.0,
+            transcript_coverage=[(465.0, 535.0)])
+        ids = [w.id for w in selected]
+        self.assertIn("audio-001-500s", ids)
+        self.assertIn("audio-002-900s", ids)
+        un = retention["audio-002-900s"]
+        self.assertTrue(un["retention_unverified"])
+        self.assertIn("outside the windows transcribed",
+                      un["retention_unverified_reason"])
+        self.assertIsNone(un["retention_passed"])
+        self.assertNotIn("audio-002-900s", [r["id"] for r in rejected])
+        self.assertIn("retention-unverified", note)
+
+    def test_transcribed_silence_is_scored_and_vetoed(self):
+        # Window at 100 WAS transcribed and contained no speech cues:
+        # that is evidence, so it is scored/vetoed, not unverified.
+        windows = [_win("audio-001-100s", 100.0, multiplier=9.0),
+                   _win("audio-002-500s", 500.0, multiplier=3.0)]
+        selected, retention, rejected, _note = evaluate_candidates(
+            windows, self._fused(windows), _cues(490, STORY), "audio",
+            600.0, top=5, threshold=45.0,
+            transcript_coverage=[(65.0, 135.0), (465.0, 535.0)])
+        self.assertNotIn("audio-001-100s", [w.id for w in selected])
+        entry = next(r for r in rejected if r["id"] == "audio-001-100s")
+        self.assertFalse(entry["retention_unverified"])
+        self.assertFalse(entry["retention_passed"])
+
+    def test_no_transcript_flagged_with_reason(self):
+        windows = [_win("audio-001-100s", 100.0)]
+        _sel, retention, _rej, note = evaluate_candidates(
+            windows, {}, [], "audio", 200.0, top=5, threshold=45.0)
+        data = retention["audio-001-100s"]
+        self.assertTrue(data["retention_unverified"])
+        self.assertIn("retention bar did not reject",
+                      data["retention_unverified_reason"])
+        self.assertIn("retention bar did not reject", note)
+
+    def test_near_duplicate_overlapping_clips_deduped(self):
+        windows = [_win("audio-001-500s", 500.0, multiplier=3.0),
+                   _win("audio-002-505s", 505.0, multiplier=3.0),
+                   _win("audio-003-900s", 900.0, multiplier=3.0)]
+        cues = _cues(490, STORY) + _cues(890, STORY)
+        selected, _ret, rejected, note = evaluate_candidates(
+            windows, self._fused(windows), cues, "audio", 1000.0,
+            top=5, threshold=45.0)
+        ids = [w.id for w in selected]
+        # Only one of the 500/505 pair is cut; the distinct 900 story is.
+        self.assertEqual(len([i for i in ids if i in
+                              ("audio-001-500s", "audio-002-505s")]), 1)
+        self.assertIn("audio-003-900s", ids)
+        dup = [r for r in rejected
+               if any("near-duplicate" in x.lower()
+                      for x in r["rejection_reasons"])]
+        self.assertEqual(len(dup), 1)
+        self.assertIn("near-duplicate", note)
+
+    def test_near_duplicate_deduped_without_transcript(self):
+        windows = [_win("audio-001-100s", 100.0),
+                   _win("audio-002-104s", 104.0),
+                   _win("audio-003-500s", 500.0)]
+        selected, _ret, rejected, _note = evaluate_candidates(
+            windows, {}, [], "audio", 600.0, top=5, threshold=45.0)
+        self.assertEqual([w.id for w in selected],
+                         ["audio-001-100s", "audio-003-500s"])
+        self.assertTrue(any("near-duplicate" in " ".join(
+            r["rejection_reasons"]).lower() for r in rejected))
+
+    def test_topic_context_fields_pass_through_unchanged(self):
+        windows = [_win("audio-001-500s", 500.0, multiplier=3.0)]
+
+        class FakeScore:
+            def to_dict(self):
+                return {
+                    "retention_score": 80.0, "retention_breakdown": {},
+                    "retention_passed": True, "retention_threshold": 45.0,
+                    "retention_reasons": [], "rejection_reasons": [],
+                    "hook_text": "hook", "transcript_excerpt": "x",
+                    "word_count": 10, "words_per_second": 2.0,
+                    "unique_ratio": 0.9,
+                    "topic_label": "storytime",
+                    "context_reason": "Self-contained anecdote.",
+                    "some_future_field": {"nested": [1, 2]},
+                }
+        with mock.patch("src.selection.score_candidate",
+                        return_value=FakeScore()):
+            selected, retention, _rej, _note = evaluate_candidates(
+                windows, self._fused(windows), _cues(490, STORY),
+                "audio", 600.0, top=5, threshold=45.0)
+        data = retention[selected[0].id]
+        self.assertEqual(data["topic_label"], "storytime")
+        self.assertEqual(data["context_reason"], "Self-contained anecdote.")
+        self.assertEqual(data["some_future_field"], {"nested": [1, 2]})
+        self.assertFalse(data["retention_unverified"])
+        self.assertIsNone(data["retention_unverified_reason"])
+
+
+class TestPoolAllocationAndFallbacks(unittest.TestCase):
+    def test_pool_allocation_reserves_tier3_slots(self):
+        # 20 chat spikes + 10 volume-only in a pool of 20: tier 3 must
+        # not be starved out before scoring.
+        chat = [_win(f"clip-{i:03d}", 100.0 + i * 100, source="chat")
+                for i in range(20)]
+        audio = [_win(f"audio-{i:03d}", 5000.0 + i * 100)
+                 for i in range(10)]
+        fused = {}
+        for w in chat:
+            fused[w.id] = {"signals": ["chat"], "tier": 2,
+                           "priority_label": "Chat only"}
+        for w in audio:
+            fused[w.id] = {"signals": ["volume"], "tier": 3,
+                           "priority_label": "Volume only"}
+        pool = allocate_candidate_pool(chat + audio, fused, 20)
+        self.assertEqual(len(pool), 20)
+        tiers = [fused[w.id]["tier"] for w in pool]
+        self.assertEqual(tiers.count(3), 5)
+        self.assertEqual(tiers.count(2), 15)
+        # Tier priority in presentation order.
+        self.assertEqual(tiers, sorted(tiers))
+
+    def test_evaluate_pool_size_scores_tier3_story(self):
+        # End to end: chat spikes over music, one volume-only story.
+        # With per-tier pool allocation the story is scored/selected
+        # instead of being capped out by chat.
+        chat = [_win(f"clip-{i:03d}", 100.0 + i * 100, source="chat")
+                for i in range(20)]
+        story_win = _win("audio-001-5000s", 5000.0, multiplier=3.0)
+        fused = {}
+        for w in chat:
+            fused[w.id] = {"signals": ["chat"], "tier": 2,
+                           "priority_label": "Chat only",
+                           "chat_score": 5.0, "volume_score": 0.0,
+                           "combined_score": 5.0, "source": "chat"}
+        fused[story_win.id] = {"signals": ["volume"], "tier": 3,
+                               "priority_label": "Volume only",
+                               "chat_score": 0.0, "volume_score": 3.0,
+                               "combined_score": 3.0, "source": "audio"}
+        cues = []
+        for w in chat:
+            cues += _cues(w.peak_time - 10, MUSIC)
+        cues += _cues(4990, STORY)
+        selected, retention, _rejected, _note = evaluate_candidates(
+            chat + [story_win], fused, cues, "chat", 6000.0,
+            top=5, threshold=45.0, pool_size=20,
+            volume_available=True)
+        self.assertIn("audio-001-5000s", [w.id for w in selected])
+        self.assertTrue(
+            retention["audio-001-5000s"]["retention_passed"])
+
+    def test_music_only_caption_track_is_unverified_fallback(self):
+        # Platform captions over a long VOD contain only [music]
+        # markers: speech was never transcribed, so candidates are
+        # retention-unverified rather than all vetoed for low speech.
+        windows = [_win("audio-001-1000s", 1000.0),
+                   _win("audio-002-3000s", 3000.0)]
+        fused = {w.id: {"signals": ["volume"], "tier": 3,
+                        "priority_label": "Volume only",
+                        "volume_score": w.multiplier, "source": "audio"}
+                 for w in windows}
+        cues = [Cue(t, t + 30, "[music]") for t in range(0, 7200, 30)]
+        selected, retention, rejected, note = evaluate_candidates(
+            windows, fused, cues, "audio", 7200.0, top=5, threshold=45.0)
+        self.assertEqual(len(selected), 2)
+        for w in selected:
+            data = retention[w.id]
+            self.assertTrue(data["retention_unverified"])
+            self.assertEqual(data["retention_unverified_code"],
+                             "no_speech_in_transcript")
+            self.assertIsNone(data["retention_passed"])
+        self.assertEqual(rejected, [])
+        self.assertIn("did not reject", note)
+
+    def test_transcript_proposal_gets_no_chat_bonus_from_own_words(self):
+        # Chat replay exists; the only moment is a transcript story.
+        # Its own words must not appear as sample chat or earn chat
+        # score, and available-but-not-spiking volume scores 0.
+        cues = _cues(490, STORY)
+        selected, retention, _rejected, _note = evaluate_candidates(
+            [], {}, cues, "chat", 600.0, top=5, threshold=45.0,
+            volume_available=True)
+        self.assertTrue(selected)
+        win = selected[0]
+        self.assertEqual(win.source, "transcript")
+        self.assertEqual(win.sample_messages, [])
+        breakdown = retention[win.id]["retention_breakdown"]
+        self.assertEqual(breakdown["chat"], 0.0)
+        self.assertEqual(breakdown["volume"], 0.0)
+        self.assertEqual(retention[win.id]["missing_signals"], [])
 
 
 if __name__ == "__main__":

@@ -61,8 +61,14 @@ audio windows weaker than it are ignored entirely (no boost, no tier 3).
 Default 1.5 ~= +3.5 dB above the stream median. Pass
 ``min_volume_multiplier=0`` (or 1.0) to accept every audio window.
 
-``max_clips`` caps the returned list after tier ranking, so selection
-fills tier 1 first, then tier 2, then tier 3 up to the cap. ``None``
+``max_clips`` caps the returned candidate pool. The cap is allocated
+fairly across the tiers present (roughly 40% tier 1 / 35% tier 2 / 25%
+tier 3, renormalised over present tiers, each present tier guaranteed a
+slot when the cap allows) instead of filling tier 1, then 2, then 3 --
+otherwise 20 chat spikes fill a 20-candidate pool and volume-only
+moments are never even retention-scored. Within its allocation each
+tier keeps its best-ranked clips, and the returned pool is still in
+tier order. ``fair_pool=False`` restores strict tier filling. ``None``
 (default) returns everything.
 
 Ids are NOT renumbered: a fused clip keeps its underlying window id
@@ -232,13 +238,16 @@ def fuse_spikes(
     min_volume_multiplier: float = 1.5,
     require_correspondence: bool = False,
     max_clips: Optional[int] = None,
+    fair_pool: bool = True,
 ) -> List[FusedClip]:
     """Fuse chat and volume spike windows into tier-ranked clips.
 
     Tier 1 chat+volume, then tier 2 chat-only, then tier 3 volume-only
     (see module docstring). ``require_correspondence=True`` excludes
-    tier 3 entirely (strict mode). ``max_clips`` caps the result after
-    ranking, filling tier 1, then 2, then 3.
+    tier 3 entirely (strict mode). ``max_clips`` caps the candidate
+    pool with a fair per-tier allocation (see module docstring) so a
+    flood of chat spikes cannot starve tier 3 out of the pool before
+    retention scoring ever sees it.
     """
     if tolerance_seconds < 0:
         raise ValueError("tolerance_seconds must be >= 0")
@@ -314,9 +323,65 @@ def fuse_spikes(
         clips.extend(_volume_only_clip(w) for w in unmatched_audio)
 
     ranked = _rank(clips)
-    if max_clips is not None:
-        ranked = ranked[:max_clips]
+    if max_clips is not None and len(ranked) > max_clips:
+        ranked = _fair_cap(ranked, max_clips) if fair_pool else ranked[:max_clips]
     return ranked
+
+
+# Candidate-pool shares per tier when max_clips caps the pool. Tier 3's
+# quarter is the guarantee that volume-only moments reach retention
+# scoring even on chat-heavy VODs; final clip selection is retention's
+# job, not the pool cap's.
+_POOL_SHARES = {1: 0.40, 2: 0.35, 3: 0.25}
+
+
+def _fair_cap(ranked: List[FusedClip], max_clips: int) -> List[FusedClip]:
+    """Cap a tier-ranked pool, guaranteeing each present tier a share.
+
+    Shares are renormalised over the tiers actually present (chat-only +
+    volume-only pool of 20 -> 12/8), unused share from a tier with fewer
+    clips than its allocation flows to the other tiers in tier order,
+    and every present tier gets at least one slot when
+    ``max_clips >= number of present tiers``. Result stays tier-ranked.
+    """
+    if max_clips <= 0:
+        return []
+    by_tier: Dict[int, List[FusedClip]] = {}
+    for clip in ranked:
+        by_tier.setdefault(clip.tier, []).append(clip)
+    tiers = sorted(by_tier)
+    if len(tiers) == 1:
+        return ranked[:max_clips]
+    total_share = sum(_POOL_SHARES[t] for t in tiers)
+    # Largest-remainder allocation of the cap across present tiers.
+    raw = {t: max_clips * _POOL_SHARES[t] / total_share for t in tiers}
+    alloc = {t: int(raw[t]) for t in tiers}
+    for t in sorted(tiers, key=lambda t: (-(raw[t] - alloc[t]), t)):
+        if sum(alloc.values()) >= max_clips:
+            break
+        alloc[t] += 1
+    if max_clips >= len(tiers):
+        # Guarantee >=1 per present tier, taken from the largest holder.
+        for t in tiers:
+            if alloc[t] == 0:
+                donor = max(tiers, key=lambda d: (alloc[d], -d))
+                if alloc[donor] > 1:
+                    alloc[donor] -= 1
+                    alloc[t] = 1
+    # A tier cannot use more slots than it has clips; redistribute the
+    # surplus to tiers that still have unselected clips, tier order first.
+    selected: List[FusedClip] = []
+    taken = {t: min(alloc[t], len(by_tier[t])) for t in tiers}
+    surplus = max_clips - sum(taken.values())
+    for t in tiers:
+        if surplus <= 0:
+            break
+        extra = min(surplus, len(by_tier[t]) - taken[t])
+        taken[t] += extra
+        surplus -= extra
+    for t in tiers:
+        selected.extend(by_tier[t][:taken[t]])
+    return _rank(selected)
 
 
 def _rank(clips: List[FusedClip]) -> List[FusedClip]:

@@ -8,9 +8,12 @@ from pathlib import Path
 from unittest import mock
 
 from src.captions import (
+    DEFAULT_HIGHLIGHT_COLOUR,
     CaptionsUnavailable,
     Cue,
     build_ass,
+    highlight_colour_to_ass,
+    normalise_highlight_colour,
     escape_ass_text,
     parse_srt,
     parse_vtt,
@@ -323,6 +326,116 @@ class TranscribeTests(unittest.TestCase):
         self.assertEqual(cues[0].text, "hello world")
         self.assertEqual(cues[0].words,
                          [(1.0, 1.4, "hello"), (1.5, 2.0, "world")])
+
+
+
+class KaraokeHighlightColourTests(unittest.TestCase):
+    """Built-in word-by-word karaoke: yellow by default, configurable."""
+
+    CUE = Cue(1.0, 3.0, "hello brave world",
+              words=[(1.0, 1.5, "hello"), (1.6, 2.2, "brave"),
+                     (2.3, 3.0, "world")])
+
+    def _caption_primary(self, ass):
+        for line in ass.splitlines():
+            if line.startswith("Style: Caption,"):
+                return line.split(",")[3]  # PrimaryColour
+        self.fail("Caption style missing")
+
+    def test_default_is_yellow_karaoke(self):
+        self.assertEqual(DEFAULT_HIGHLIGHT_COLOUR, "#FFD700")
+        ass = build_ass([self.CUE])  # no settings supplied
+        # Amber-yellow #FFD700 in ASS &HAABBGGRR order.
+        self.assertEqual(self._caption_primary(ass), "&H0000D7FF")
+        self.assertIn("{\\k60}hello {\\k70}brave {\\k70}world", ass)
+
+    def test_custom_hex_colour_converted_to_ass_bgr(self):
+        # #112233 -> blue=33 green=22 red=11 -> &H00332211
+        ass = build_ass([self.CUE], highlight_color="#112233")
+        self.assertEqual(self._caption_primary(ass), "&H00332211")
+        self.assertEqual(highlight_colour_to_ass("#00FF00"), "&H0000FF00")
+        self.assertEqual(normalise_highlight_colour("00ff00"), "#00FF00")
+
+    def test_named_preset_colour(self):
+        ass = build_ass([self.CUE], highlight_color="cyan")
+        self.assertEqual(self._caption_primary(ass),
+                         highlight_colour_to_ass("#00E5FF"))
+        self.assertEqual(normalise_highlight_colour(" Yellow "), "#FFD700")
+
+    def test_invalid_colour_falls_back_to_yellow(self):
+        for bad in ("not-a-colour", "#12345", "#GGGGGG", "", None, 42):
+            self.assertEqual(normalise_highlight_colour(bad), "#FFD700")
+        ass = build_ass([self.CUE], highlight_color="bogus")
+        self.assertEqual(self._caption_primary(ass), "&H0000D7FF")
+        self.assertIn("\\k", ass)  # karaoke still on
+
+    def test_highlight_off_produces_no_karaoke_tags(self):
+        ass = build_ass([self.CUE], highlight_words=False,
+                        highlight_color="#00FF00")
+        self.assertNotIn("\\k", ass)
+        self.assertIn("CaptionPhrase", ass)
+
+
+class ClipperKaraokeThreadingTests(unittest.TestCase):
+    """clipper.build_review_queue threads highlight config to build_ass
+    and passes retention/topic fields through to the queue unchanged."""
+
+    def _run_queue(self, tmp, **kwargs):
+        import json
+        from src import clipper
+        from src.detect_spikes import SpikeWindow
+        window = SpikeWindow(
+            id="audio-001-10s", peak_time=10.0, clip_start=5.0,
+            clip_end=15.0, peak_rate_per_sec=-10.0,
+            baseline_rate_per_sec=-30.0, multiplier=5.0, message_count=0,
+            sample_messages=["Audio peak"], source="audio")
+        cues = [Cue(6.0, 8.0, "hello brave world",
+                    words=[(6.0, 6.6, "hello"), (6.6, 7.3, "brave"),
+                           (7.3, 8.0, "world")])]
+        out = Path(tmp) / "clips"
+        with mock.patch.object(
+                clipper, "cut_vertical_reel",
+                side_effect=lambda video_path, output_path, start, end,
+                **kw: Path(output_path).write_bytes(b"x") or Path(output_path)):
+            queue_path = clipper.build_review_queue(
+                video_path=Path(tmp) / "vid.mp4", windows=[window],
+                output_dir=out, caption_cues=cues, captions_status="whisper",
+                retention_by_id={window.id: {
+                    "retention_score": 80.0, "retention_passed": True,
+                    "retention_unverified": False,
+                    "topic_label": "storytime",
+                    "context_reason": "Self-contained anecdote.",
+                    "some_future_field": 7}},
+                **kwargs)
+        queue = json.loads(Path(queue_path).read_text())
+        ass = (out / "audio-001-10s.ass").read_text()
+        return queue[0], ass
+
+    def test_default_pipeline_yellow_karaoke_and_topic_passthrough(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            item, ass = self._run_queue(tmp)
+        self.assertIn("&H0000D7FF", ass)
+        self.assertIn("\\k", ass)
+        self.assertTrue(item["caption_highlight"])
+        self.assertEqual(item["caption_highlight_color"], "#FFD700")
+        self.assertEqual(item["topic_label"], "storytime")
+        self.assertEqual(item["context_reason"], "Self-contained anecdote.")
+        self.assertEqual(item["some_future_field"], 7)
+
+    def test_custom_colour_and_highlight_off_threaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            item, ass = self._run_queue(
+                tmp, caption_highlight_color="#112233")
+        self.assertIn("&H00332211", ass)
+        self.assertEqual(item["caption_highlight_color"], "#112233")
+        with tempfile.TemporaryDirectory() as tmp:
+            item, ass = self._run_queue(
+                tmp, caption_highlight=False,
+                caption_highlight_color="bogus")
+        self.assertNotIn("\\k", ass)
+        self.assertFalse(item["caption_highlight"])
+        # Invalid colour fell back to yellow in the queue echo too.
+        self.assertEqual(item["caption_highlight_color"], "#FFD700")
 
 
 if __name__ == "__main__":

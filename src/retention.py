@@ -14,13 +14,17 @@ Scoring (each component 0-100, total 0-100)
 -------------------------------------------
 Weights: semantic 30, speech 20, story 20, chat 20, volume 10. Chat and
 volume are *signals only*: together they are 30% of the score, so they can
-lift a real moment but never manufacture one. When ``chat_multiplier`` is
-``None`` (chat replay unavailable, e.g. a volume-only job) the chat weight
-is renormalised away over the remaining components instead of scoring 0,
-so volume-only jobs are not auto-failed for missing chat. The same
-renormalisation applies when ``volume_multiplier`` is ``None``. Tier adds
-only a small bonus (tier 1 +4, tier 2 +2, tier 3 +0); quality vetoes beat
-tier, always.
+lift a real moment but never manufacture one. When a signal is unavailable
+(``chat_multiplier``/``volume_multiplier`` is ``None``, e.g. no chat
+replay) it is imputed at a neutral-low 30 instead of scoring 0 or being
+renormalised away: renormalising gave candidates with *both* signals
+missing (transcript proposals) a free ride over spike candidates that had
+one real, possibly weak, signal. Imputation is even-handed -- every
+candidate in a job with no chat replay gets the same chat prior -- and a
+real spike (50+) still beats it. Tier adds only a small bonus (tier 1 +4,
+tier 2 +2, tier 3 +0); quality vetoes beat tier, always. A passing window
+is also guaranteed to be at least ``min_seconds`` long (15s by default)
+with a non-empty hook quote taken from inside the window.
 
 Hard vetoes (``passed`` is False and the total is capped below threshold,
 regardless of volume/chat/tier):
@@ -62,6 +66,7 @@ source-VOD time.
 
 from __future__ import annotations
 
+import bisect
 import copy
 import math
 import re
@@ -71,8 +76,10 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 __all__ = [
     "DEFAULT_THRESHOLD",
+    "PreparedCues",
     "RetentionScore",
     "dedupe_cues",
+    "prepare_cues",
     "propose_transcript_windows",
     "refine_window",
     "score_candidate",
@@ -89,6 +96,9 @@ _MIN_WORDS = 12
 _MIN_WORDS_PER_SECOND = 0.4
 _MIN_SEMANTIC = 22.0
 _SILENCE_GAP = 1.2
+# Neutral-low prior for an unavailable chat/volume signal (see docstring).
+_MISSING_SIGNAL_SCORE = 30.0
+_DEFAULT_MIN_SECONDS = 15.0
 
 # ---------------------------------------------------------------------------
 # Lexicons
@@ -241,10 +251,23 @@ def dedupe_cues(cues: Iterable[Any]) -> List[Any]:
     cue_list = list(cues or [])
     kept: List[Any] = []
     kept_tokens: List[List[str]] = []
+    # Prefix maximum of kept cue ends: with sorted input, once every kept
+    # cue up to some index ends before this cue starts, no earlier cue can
+    # overlap it either, so the backwards scan can stop there instead of
+    # walking hundreds of cues per input cue on a 2h transcript.
+    kept_prefix_max_end: List[float] = []
     sorted_input = all(
         _cue_start(cue_list[i]) <= _cue_start(cue_list[i + 1])
         for i in range(len(cue_list) - 1)
     )
+
+    def _keep(cue: Any, tokens: List[str]) -> None:
+        kept.append(cue)
+        kept_tokens.append(tokens)
+        end = _cue_end(cue)
+        kept_prefix_max_end.append(
+            end if not kept_prefix_max_end
+            else max(kept_prefix_max_end[-1], end))
 
     for cue in cue_list:
         start, end = _cue_start(cue), _cue_end(cue)
@@ -260,24 +283,19 @@ def dedupe_cues(cues: Iterable[Any]) -> List[Any]:
                 for k in kept[-8:]
             )
             if not duplicate and raw_text.strip():
-                kept.append(cue)
-                kept_tokens.append([])
+                _keep(cue, [])
             continue
 
-        # Only cues overlapping in time can be rolling duplicates.
+        # Only cues overlapping in time can be rolling duplicates. With
+        # sorted input the prefix-max-end lets us stop as soon as no
+        # earlier kept cue can reach this cue's start.
         recent: List[int] = []
         for idx in range(len(kept) - 1, -1, -1):
+            if sorted_input and kept_prefix_max_end[idx] < start - 0.3:
+                break
             k_start, k_end = _cue_start(kept[idx]), _cue_end(kept[idx])
             if k_start < end + 0.3 and start < k_end + 0.3:
                 recent.append(idx)
-            elif sorted_input and k_end < start - 0.3 and k_start < start:
-                # Sorted input: everything earlier ends even sooner... but
-                # a long cue could still overlap, so only stop once the
-                # kept cue also *started* well before this one ends and
-                # several non-overlapping cues have passed. Keep it simple
-                # and correct: stop after scanning 40 cues back.
-                if len(kept) - idx > 40:
-                    break
             if len(kept) - idx > 200 and sorted_input:
                 break
 
@@ -288,17 +306,19 @@ def dedupe_cues(cues: Iterable[Any]) -> List[Any]:
         # trimmed to its new words). The chain reaches back past cues
         # that no longer directly overlap this one.
         chain = set(recent)
-        changed = True
-        while changed and len(chain) < 12:
-            changed = False
-            for idx in range(max(0, len(kept) - 24), len(kept)):
-                if idx in chain:
-                    continue
-                if any(_cue_start(kept[idx]) < _cue_end(kept[j]) + 0.3
-                       and _cue_start(kept[j]) < _cue_end(kept[idx]) + 0.3
-                       for j in chain):
-                    chain.add(idx)
-                    changed = True
+        if chain:
+            lo = max(0, min(chain) - 12)
+            changed = True
+            while changed and len(chain) < 12:
+                changed = False
+                for idx in range(lo, len(kept)):
+                    if idx in chain:
+                        continue
+                    if any(_cue_start(kept[idx]) < _cue_end(kept[j]) + 0.3
+                           and _cue_start(kept[j]) < _cue_end(kept[idx]) + 0.3
+                           for j in chain):
+                        chain.add(idx)
+                        changed = True
         accumulated: List[str] = []
         for idx in sorted(chain):
             accumulated.extend(kept_tokens[idx])
@@ -332,8 +352,7 @@ def dedupe_cues(cues: Iterable[Any]) -> List[Any]:
         if drop or not new_tokens:
             continue
         if new_tokens == tokens:
-            kept.append(cue)
-            kept_tokens.append(tokens)
+            _keep(cue, tokens)
         else:
             trimmed = copy.copy(cue)
             # Rebuild text from the surviving spoken words. Original
@@ -344,19 +363,151 @@ def dedupe_cues(cues: Iterable[Any]) -> List[Any]:
                 trimmed.text = " ".join(words[len(tokens) - len(new_tokens):])
             else:
                 trimmed.text = " ".join(new_tokens)
-            kept.append(trimmed)
-            kept_tokens.append(new_tokens)
+            _keep(trimmed, new_tokens)
     return kept
 
 
-def _window_cues(cues: Sequence[Any], start: float, end: float) -> List[Any]:
-    """Deduped cues overlapping [start, end], sorted by start."""
-    overlapping = [
-        c for c in (cues or [])
-        if _cue_end(c) > start and _cue_start(c) < end
-    ]
-    overlapping.sort(key=lambda c: (_cue_start(c), _cue_end(c)))
-    return dedupe_cues(overlapping)
+def _overlap_bounds(starts: List[float], ends: List[float],
+                    prefix_max_end: List[float],
+                    start: float, end: float) -> Tuple[int, int]:
+    """Index range that may contain items overlapping [start, end].
+
+    ``starts`` must be sorted. Items before the returned low bound all end
+    at/before ``start`` (prefix-max-end), items at/after the high bound
+    start at/after ``end``; callers filter the small range in between.
+    This replaces full-transcript rescans per candidate/anchor.
+    """
+    hi = bisect.bisect_left(starts, end)
+    lo = bisect.bisect_right(prefix_max_end, start)
+    return min(lo, hi), hi
+
+
+class PreparedCues:
+    """A transcript prepared once for many candidate evaluations.
+
+    Cues are sorted and rolling-caption-deduped a single time, with
+    start/end indexes for bisect slicing and sentence units computed
+    lazily once. Pass the result of :func:`prepare_cues` anywhere a cue
+    sequence is accepted (:func:`score_candidate`, :func:`refine_window`,
+    :func:`propose_transcript_windows`) when scoring a whole pool against
+    a long transcript; plain sequences still work and are prepared on the
+    spot.
+    """
+
+    __slots__ = ("cues", "starts", "ends", "spoken", "_prefix_max_end",
+                 "_sentences", "_sentence_starts", "_sentence_ends",
+                 "_sentence_prefix_max_end", "has_speech")
+
+    def __init__(self, cues: Iterable[Any]):
+        ordered = sorted(
+            (c for c in (cues or []) if _cue_text(c).strip()),
+            key=lambda c: (_cue_start(c), _cue_end(c)),
+        )
+        self.cues = dedupe_cues(ordered)
+        self.starts = [_cue_start(c) for c in self.cues]
+        self.ends = [_cue_end(c) for c in self.cues]
+        self.spoken = [_spoken_text(_cue_text(c)) for c in self.cues]
+        self.has_speech = any(self.spoken)
+        self._prefix_max_end: List[float] = []
+        for end in self.ends:
+            self._prefix_max_end.append(
+                end if not self._prefix_max_end
+                else max(self._prefix_max_end[-1], end))
+        self._sentences: Optional[List[Any]] = None
+        self._sentence_starts: List[float] = []
+        self._sentence_ends: List[float] = []
+        self._sentence_prefix_max_end: List[float] = []
+
+    def __len__(self) -> int:
+        return len(self.cues)
+
+    def __bool__(self) -> bool:
+        return bool(self.cues)
+
+    def overlapping(self, start: float, end: float) -> List[Any]:
+        """Deduped cues overlapping [start, end], sorted by start."""
+        lo, hi = _overlap_bounds(self.starts, self.ends,
+                                 self._prefix_max_end, start, end)
+        return [self.cues[i] for i in range(lo, hi)
+                if self.ends[i] > start]
+
+    def overlapping_spoken(self, start: float, end: float) -> List[Any]:
+        lo, hi = _overlap_bounds(self.starts, self.ends,
+                                 self._prefix_max_end, start, end)
+        return [self.cues[i] for i in range(lo, hi)
+                if self.ends[i] > start and self.spoken[i]]
+
+    @property
+    def sentences(self) -> List[Any]:
+        if self._sentences is None:
+            spoken_cues = [c for c, text in zip(self.cues, self.spoken)
+                           if text]
+            self._sentences = _sentences(spoken_cues)
+            self._sentence_starts = [s.start for s in self._sentences]
+            self._sentence_ends = [s.end for s in self._sentences]
+            self._sentence_prefix_max_end = []
+            for end in self._sentence_ends:
+                self._sentence_prefix_max_end.append(
+                    end if not self._sentence_prefix_max_end
+                    else max(self._sentence_prefix_max_end[-1], end))
+        return self._sentences
+
+    def sentences_overlapping(self, start: float, end: float) -> List[Any]:
+        sentences = self.sentences
+        lo, hi = _overlap_bounds(self._sentence_starts, self._sentence_ends,
+                                 self._sentence_prefix_max_end, start, end)
+        return [sentences[i] for i in range(lo, hi)
+                if self._sentence_ends[i] > start]
+
+
+def prepare_cues(cues: Any) -> PreparedCues:
+    """Prepare ``cues`` once for repeated scoring/refining/proposing."""
+    if isinstance(cues, PreparedCues):
+        return cues
+    return PreparedCues(cues or [])
+
+
+def _clip_cue_to_window(cue: Any, start: float, end: float) -> Any:
+    """Copy of ``cue`` with only the words spoken inside [start, end].
+
+    A cue straddling a clip edge otherwise leaks its full text into the
+    transcript, so the hook quote could come from *before* the clip
+    starts. Word timings are used when present; otherwise words are
+    apportioned by the time overlap. Cue timing is kept original so
+    sentence-boundary detection still sees the straddle.
+    """
+    c_start, c_end = _cue_start(cue), _cue_end(cue)
+    if c_start >= start and c_end <= end:
+        return cue
+    spoken = _spoken_text(_cue_text(cue))
+    if not spoken:
+        return cue  # marker-only cue: no words to leak
+    words = getattr(cue, "words", None) or []
+    clipped = copy.copy(cue)
+    if words:
+        inside = [(s, e, w) for (s, e, w) in words
+                  if float(e) > start and float(s) < end]
+        clipped.text = " ".join(str(w).strip() for _s, _e, w in inside)
+        try:
+            clipped.words = inside
+        except Exception:
+            pass
+        return clipped
+    tokens = spoken.split()
+    span = max(0.001, c_end - c_start)
+    lo = int(math.floor(max(0.0, start - c_start) / span * len(tokens)))
+    hi = int(math.ceil(max(0.0, end - c_start) / span * len(tokens)))
+    lo = max(0, min(len(tokens), lo))
+    hi = max(lo, min(len(tokens), hi))
+    clipped.text = " ".join(tokens[lo:hi])
+    return clipped
+
+
+def _window_cues(cues: Any, start: float, end: float) -> List[Any]:
+    """Deduped cues overlapping [start, end], text clipped to the window."""
+    prepared = prepare_cues(cues)
+    return [_clip_cue_to_window(c, start, end)
+            for c in prepared.overlapping(start, end)]
 
 
 def _transcript_of(window_cues: Sequence[Any]) -> str:
@@ -406,6 +557,9 @@ class RetentionScore:
     word_count: int = 0
     words_per_second: float = 0.0
     unique_ratio: float = 0.0
+    # Signals that were unavailable and imputed at the neutral prior
+    # (subset of ["chat", "volume"]); empty when both were real.
+    missing_signals: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON-safe dict for the queue/UI/coordinator."""
@@ -427,6 +581,7 @@ class RetentionScore:
             "word_count": int(self.word_count),
             "words_per_second": round(float(self.words_per_second), 3),
             "unique_ratio": round(float(self.unique_ratio), 3),
+            "missing_signals": list(self.missing_signals),
         }
 
 
@@ -434,20 +589,48 @@ class RetentionScore:
 # Component scoring helpers
 # ---------------------------------------------------------------------------
 
+_PHRASE_RE_CACHE: Dict[Tuple[str, ...], "re.Pattern[str]"] = {}
+
+
+def _phrase_re(phrases: Sequence[str]) -> "re.Pattern[str]":
+    """One compiled alternation per lexicon (longest phrase first).
+
+    The old per-phrase regex scan ran ~150 regexes per transcript
+    feature extraction, which dominated 2h-transcript proposal scoring.
+    """
+    key = tuple(phrases)
+    pattern = _PHRASE_RE_CACHE.get(key)
+    if pattern is None:
+        alternatives = sorted(key, key=len, reverse=True)
+        pattern = re.compile(
+            r"\b(?:" + "|".join(re.escape(p) for p in alternatives) + r")\b")
+        _PHRASE_RE_CACHE[key] = pattern
+    return pattern
+
+
+def _phrase_matches(lowered: str, phrases: Sequence[str]) -> List[str]:
+    """Non-overlapping phrase matches in occurrence order.
+
+    Overlapping lexicon entries count once: "production team" is one
+    production occurrence, not "production" + "production team"; likewise
+    "wait wait" is one hook, not "wait wait" + "wait".
+    """
+    if not lowered or not phrases:
+        return []
+    return [m.group(0) for m in _phrase_re(phrases).finditer(lowered)]
+
+
 def _phrase_hits(lowered: str, phrases: Sequence[str]) -> List[str]:
     """Distinct phrases present in ``lowered`` (word-boundary aware)."""
-    hits = []
-    for phrase in phrases:
-        if re.search(r"\b" + re.escape(phrase) + r"\b", lowered):
-            hits.append(phrase)
-    return hits
+    seen: List[str] = []
+    for match in _phrase_matches(lowered, phrases):
+        if match not in seen:
+            seen.append(match)
+    return seen
 
 
 def _phrase_occurrences(lowered: str, phrases: Sequence[str]) -> int:
-    total = 0
-    for phrase in phrases:
-        total += len(re.findall(r"\b" + re.escape(phrase) + r"\b", lowered))
-    return total
+    return len(_phrase_matches(lowered, phrases))
 
 
 @dataclass
@@ -568,9 +751,15 @@ def _speech_score(word_count: int, wps: float,
 
 
 def _story_score(transcript: str, window_cues: Sequence[Any],
-                 all_cues: Sequence[Any], start: float, end: float,
+                 prepared: PreparedCues, start: float, end: float,
                  f: _TranscriptFeatures) -> Tuple[float, bool, bool]:
-    """Returns (score, starts_at_boundary, ends_complete)."""
+    """Returns (score, starts_at_boundary, ends_complete).
+
+    Lowercase/unpunctuated auto-captions are judged on cue boundaries,
+    not on punctuation/casing they never had: previously the identical
+    story lost ~16 story points (boundary + sentence-count credit)
+    merely for being auto-caption styled.
+    """
     if not f.tokens or not window_cues:
         return 0.0, False, False
     spoken_cues = [c for c in window_cues if _spoken_text(_cue_text(c))]
@@ -579,50 +768,67 @@ def _story_score(transcript: str, window_cues: Sequence[Any],
     first, last = spoken_cues[0], spoken_cues[-1]
     first_text = _spoken_text(_cue_text(first))
     last_text = _spoken_text(_cue_text(last))
+    dangling = bool(f.tokens) and f.tokens[-1] in {
+        "and", "but", "so", "because", "the", "a", "to", "of", "then",
+        "if", "when", "with",
+    }
+    # Caption style: terminal punctuation anywhere in the window means
+    # boundary cues can be judged by it; its absence (typical rolling
+    # auto-captions) means cue boundaries are the only signal available.
+    punctuated = bool(re.search(r"[.!?]", transcript))
+    cased = any(ch.isupper() for ch in transcript)
 
     # Start boundary: window opens at/before the first cue (not mid-cue),
-    # the cue does not read as a lowercase continuation, and any cue just
-    # before the window ended a sentence or left a gap.
+    # the cue does not read as a lowercase continuation *in a cased/
+    # punctuated transcript*, and any cue just before the window ended a
+    # sentence or left a gap (punctuated style only).
     starts_boundary = _cue_start(first) >= start - 0.35
-    if first_text[:1].islower():
+    if first_text[:1].islower() and (punctuated or cased):
         starts_boundary = False
-    previous = [c for c in all_cues if _cue_end(c) <= start + 0.05
-                and _spoken_text(_cue_text(c))]
-    if previous:
+    previous = [c for c in prepared.overlapping_spoken(start - 30.0,
+                                                       start + 0.05)
+                if _cue_end(c) <= start + 0.05]
+    if previous and punctuated:
         prev = max(previous, key=_cue_end)
         if start - _cue_end(prev) < _SILENCE_GAP and not _TERMINAL_RE.search(
                 _spoken_text(_cue_text(prev))):
             starts_boundary = False
 
     ends_complete = bool(_TERMINAL_RE.search(last_text))
+    if not punctuated and not dangling:
+        # Unpunctuated: ending on a whole cue (not cutting it off) is the
+        # available completeness signal.
+        ends_complete = _cue_end(last) <= end + 0.35
     if _cue_end(last) > end + 0.35:
         ends_complete = False  # window cuts the last cue off
-    following = [c for c in all_cues if _cue_start(c) >= end - 0.05
-                 and _spoken_text(_cue_text(c))]
-    if following and ends_complete:
+    following = [c for c in prepared.overlapping_spoken(end - 0.05,
+                                                        end + 30.0)
+                 if _cue_start(c) >= end - 0.05]
+    if following and ends_complete and punctuated:
         nxt = min(following, key=_cue_start)
         if _cue_start(nxt) - end < 0.6 and _spoken_text(
                 _cue_text(nxt))[:1].islower():
             ends_complete = False
 
-    sentences = [s for s in _SENTENCE_SPLIT_RE.findall(transcript)
-                 if _tokens(s)]
+    if punctuated:
+        sentence_count = len([s for s in _SENTENCE_SPLIT_RE.findall(transcript)
+                              if _tokens(s)])
+    else:
+        # Cue/phrase units stand in for sentences.
+        sentence_count = max(len(spoken_cues),
+                             min(4, len(f.tokens) // 14))
     lowered = transcript.lower()
     third = max(1, len(lowered) // 3)
     setup_early = bool(_phrase_hits(lowered[:third], _SETUP_MARKERS))
     payoff_late = bool(_phrase_hits(lowered[-third:], _PAYOFF_MARKERS)) \
         or "!" in transcript[-third:] or f.laughter
-    dangling = bool(f.tokens) and f.tokens[-1] in {
-        "and", "but", "so", "because", "the", "a", "to", "of", "then",
-        "if", "when", "with",
-    }
 
     score = 18.0
     score += 20.0 if starts_boundary else -8.0
     score += 20.0 if ends_complete else -8.0
     score += 14.0 if setup_early else 0.0
     score += 16.0 if payoff_late else 0.0
-    score += 12.0 if len(sentences) >= 3 else (6.0 if len(sentences) == 2
+    score += 12.0 if sentence_count >= 3 else (6.0 if sentence_count == 2
                                                else 0.0)
     if setup_early and not payoff_late:
         score -= 12.0  # dangling setup, no payoff
@@ -643,7 +849,12 @@ def _chat_score(multiplier: Optional[float],
     else:
         # x2 -> 50, x3 -> ~73, x4 -> 90, x5+ -> ~100.
         score = 10.0 + 40.0 * math.log2(m)
-    # Excited sample messages corroborate the spike (small bonus only).
+    # Excited sample messages corroborate a real spike (small bonus
+    # only). With no spike (m <= 1) they must not manufacture one --
+    # that let a transcript proposal earn a "chat" bonus from its own
+    # transcript passed as sample messages.
+    if m <= 1.0:
+        return _clamp(score)
     excitement = 0
     for message in sample_messages or ():
         text = str(message)
@@ -735,59 +946,72 @@ def _hook_text(transcript: str, f: _TranscriptFeatures) -> str:
 # ---------------------------------------------------------------------------
 
 def score_candidate(*, start: float, end: float, peak_time: float,
-                    cues: Sequence[Any], tier: int = 3,
+                    cues: Any, tier: int = 3,
                     chat_multiplier: Optional[float] = None,
                     volume_multiplier: Optional[float] = None,
                     sample_messages: Sequence[str] = (),
-                    threshold: float = DEFAULT_THRESHOLD) -> RetentionScore:
+                    threshold: float = DEFAULT_THRESHOLD,
+                    min_seconds: float = _DEFAULT_MIN_SECONDS,
+                    require_hook: bool = True) -> RetentionScore:
     """Score one candidate window for cold-viewer retention.
 
-    ``cues`` are Cue-like objects in source-VOD time; only cues
-    overlapping ``[start, end]`` count toward the transcript (cues just
-    outside are used only to judge sentence boundaries). See the module
-    docstring for weights, renormalisation and the hard vetoes.
+    ``cues`` are Cue-like objects in source-VOD time (or a
+    :class:`PreparedCues`); only words spoken inside ``[start, end]``
+    count toward the transcript/hook, so a cue straddling an edge cannot
+    leak a hook quote from outside the clip. See the module docstring
+    for weights, missing-signal imputation and the hard vetoes. A pass
+    guarantees ``end - start >= min_seconds`` and, unless
+    ``require_hook`` is False, a non-empty hook quote.
     """
     start, end = float(start), float(end)
     duration = max(0.0, end - start)
     threshold = float(threshold)
-    all_cues = list(cues or [])
-    window_cues = _window_cues(all_cues, start, end)
+    prepared = prepare_cues(cues)
+    original_window = prepared.overlapping(start, end)
+    window_cues = [_clip_cue_to_window(c, start, end)
+                   for c in original_window]
     transcript = _transcript_of(window_cues)
     markers: List[str] = []
-    for cue in window_cues:
+    for cue in original_window:
         markers.extend(_markers(_cue_text(cue)))
     negative_markers = [
         m for m in markers
         if any(n in m for n in _NEGATIVE_MARKERS)
         and not any(p in m for p in _POSITIVE_MARKERS)
     ]
-    marker_cues = sum(1 for c in window_cues if _markers(_cue_text(c)))
+    marker_cues = sum(1 for c in original_window if _markers(_cue_text(c)))
     negative_marker_ratio = (
-        len(negative_markers) / max(1, len(window_cues))
-        if window_cues else 0.0
+        len(negative_markers) / max(1, len(original_window))
+        if original_window else 0.0
     )
 
     f = _features(transcript, markers)
     word_count = len(f.tokens)
     wps = word_count / duration if duration > 0 else 0.0
+    hook_text = _hook_text(transcript, f)
 
     semantic = _semantic_score(f, negative_marker_ratio)
     speech = _speech_score(word_count, wps, negative_marker_ratio)
     story, starts_boundary, ends_complete = _story_score(
-        transcript, window_cues, all_cues, start, end, f)
+        transcript, window_cues, prepared, start, end, f)
     chat = _chat_score(chat_multiplier, sample_messages)
     volume = _volume_score(volume_multiplier)
 
+    # Unavailable signals are imputed at a neutral-low prior, not
+    # renormalised away (which gave both-signals-missing transcript
+    # proposals a free ride) and not zeroed (which auto-failed
+    # volume-only jobs for missing chat replay).
+    missing_signals: List[str] = []
     components = {"semantic": semantic, "speech": speech, "story": story,
                   "chat": chat, "volume": volume}
-    active = dict(_WEIGHTS)
     if chat_multiplier is None:
-        del active["chat"]  # unavailable, not zero: renormalise
+        components["chat"] = _MISSING_SIGNAL_SCORE
+        missing_signals.append("chat")
     if volume_multiplier is None:
-        del active["volume"]
-    total_weight = sum(active.values())
+        components["volume"] = _MISSING_SIGNAL_SCORE
+        missing_signals.append("volume")
     total = sum(components[name] * weight
-                for name, weight in active.items()) / total_weight
+                for name, weight in _WEIGHTS.items()) / sum(_WEIGHTS.values())
     total += _TIER_BONUS.get(int(tier), 0.0)
     total = _clamp(total)
 
@@ -807,8 +1031,8 @@ def score_candidate(*, start: float, end: float, peak_time: float,
              f"Only {word_count} spoken words in {duration:.0f}s "
              f"({wps:.2f} words/sec) — mostly music/noise, "
              f"nothing for a viewer to follow")
-    bracket_dominating = bool(window_cues) and (
-        (marker_cues >= max(2, len(window_cues) / 2) and wps < 0.8)
+    bracket_dominating = bool(original_window) and (
+        (marker_cues >= max(2, len(original_window) / 2) and wps < 0.8)
         or (len(negative_markers) >= 3
             and len(negative_markers) >= max(1, word_count // 4))
     )
@@ -835,6 +1059,14 @@ def score_candidate(*, start: float, end: float, peak_time: float,
         veto(40.0,
              "Nothing semantically interesting is said — loudness alone "
              "cannot carry this window")
+    # Pass guarantees: a clip that passes is long enough to be a clip
+    # and has a quotable hook from inside the window.
+    if duration < float(min_seconds) - 0.05:
+        veto(40.0,
+             f"Window is only {duration:.0f}s — below the "
+             f"{float(min_seconds):.0f}s minimum clip length")
+    if require_hook and not hook_text:
+        veto(40.0, "No quotable hook line inside the window")
 
     if veto_cap is not None:
         total = min(total, max(0.0, veto_cap))
@@ -903,11 +1135,12 @@ def score_candidate(*, start: float, end: float, peak_time: float,
         threshold=threshold,
         reasons=reasons,
         rejection_reasons=rejection if not passed else [],
-        hook_text=_hook_text(transcript, f),
+        hook_text=hook_text,
         transcript_excerpt=excerpt,
         word_count=word_count,
         words_per_second=round(wps, 3),
         unique_ratio=round(f.unique_ratio, 3),
+        missing_signals=missing_signals,
     )
 
 
@@ -960,7 +1193,7 @@ def _sentences(cues: Sequence[Any]) -> List[_Sentence]:
 
 
 def refine_window(start: float, end: float, peak_time: float,
-                  cues: Sequence[Any], *, duration: Optional[float] = None,
+                  cues: Any, *, duration: Optional[float] = None,
                   min_seconds: float = 15.0,
                   max_seconds: float = 45.0) -> Tuple[float, float, Dict[str, Any]]:
     """Refine a raw spike window into a hook-first clip window.
@@ -969,30 +1202,40 @@ def refine_window(start: float, end: float, peak_time: float,
     sentence containing (or just before) the peak, aiming 3-10s before
     the peak so the setup is included. End moves to the sentence/cue end
     at or after the payoff. Length is clamped to
-    ``[min_seconds, max_seconds]`` where the available speech allows it,
-    and leading/trailing silence over ~1.2s at the edges is trimmed.
-    Never returns ``end <= start``; respects ``duration`` when given.
+    ``[min_seconds, max_seconds]`` where the available speech/duration
+    allows it, and leading/trailing silence over ~1.2s at the edges is
+    trimmed. The returned window always contains the peak
+    (``start <= peak_time <= end``, peak clamped to ``duration``) --
+    including for unpunctuated auto-captions, where one giant
+    "sentence" spanning the whole VOD previously refined a peak at
+    2000s to a 0-45s window that did not contain it at all.
 
-    Returns ``(refined_start, refined_end, info)`` where info has keys
+    ``cues`` may be a cue sequence or :class:`PreparedCues`. Returns
+    ``(refined_start, refined_end, info)``; info keys are
     ``original_start``, ``original_end``, ``refined_start``,
     ``refined_end``, ``start_reason``, ``end_reason``,
-    ``trimmed_leading_silence`` and ``trimmed_trailing_silence`` (the
-    last two are seconds of edge silence removed, 0.0 if none).
+    ``trimmed_leading_silence``, ``trimmed_trailing_silence`` and
+    ``contains_peak``.
     """
     original_start, original_end = float(start), float(end)
     peak = float(peak_time)
+    max_seconds = max(1.0, float(max_seconds))
+    min_seconds = max(0.0, min(float(min_seconds), max_seconds))
     lo_bound = 0.0
     hi_bound = float(duration) if duration is not None else None
     if hi_bound is not None:
         hi_bound = max(1.0, hi_bound)
         peak = min(max(peak, lo_bound), hi_bound)
+    else:
+        peak = max(lo_bound, peak)
 
-    ordered = sorted(
-        (c for c in (cues or []) if _spoken_text(_cue_text(c))),
-        key=lambda c: (_cue_start(c), _cue_end(c)),
-    )
-    ordered = dedupe_cues(ordered)
-    sentences = _sentences(ordered)
+    prepared = prepare_cues(cues)
+    # Only speech near the peak can affect refinement; slicing by bisect
+    # keeps a 2h transcript out of the per-candidate path.
+    local_lo = min(original_start, peak) - max_seconds - 60.0
+    local_hi = max(original_end, peak) + max_seconds + 60.0
+    ordered = prepared.overlapping_spoken(local_lo, local_hi)
+    sentences = prepared.sentences_overlapping(local_lo, local_hi)
 
     start_reason = "Kept original start (no sentence boundary nearby)"
     end_reason = "Kept original end (no sentence boundary nearby)"
@@ -1001,63 +1244,110 @@ def refine_window(start: float, end: float, peak_time: float,
     if new_end <= new_start:
         new_end = new_start + min_seconds
 
+    def _peak_anchored(reason: str) -> Tuple[float, float]:
+        """Window around the peak on nearby cue boundaries if available."""
+        boundary = _cue_boundary_before(ordered, peak - 2.0, peak - 15.0)
+        anchored_start = boundary if boundary is not None else peak - 7.0
+        anchored_start = max(lo_bound, min(anchored_start, peak))
+        end_boundary = _cue_boundary_after(ordered, peak + 5.0, peak + 25.0)
+        anchored_end = end_boundary if end_boundary is not None else peak + 13.0
+        anchored_end = max(anchored_end, peak + 2.0)
+        if anchored_end - anchored_start < min_seconds:
+            anchored_end = anchored_start + min_seconds
+        if anchored_end - anchored_start > max_seconds:
+            anchored_end = anchored_start + max_seconds
+            if anchored_end < peak:  # start was far before the peak
+                anchored_start = max(lo_bound, peak - max_seconds / 3.0)
+                anchored_end = anchored_start + max_seconds
+        return anchored_start, anchored_end
+
     if sentences:
-        # --- Start: setup sentence containing / just before the peak. ---
         containing = next(
             (s for s in sentences if s.start <= peak <= s.end), None)
-        before = [s for s in sentences if s.end <= peak]
-        setup = containing or (before[-1] if before else sentences[0])
-        lead = peak - setup.start
-        if 3.0 <= lead <= 12.0:
-            new_start = setup.start
-            start_reason = ("Moved start to the setup sentence boundary "
-                            f"({lead:.0f}s before the peak)")
-        elif lead < 3.0:
-            # Peak lands almost immediately: pull in the previous
-            # sentence so the viewer gets the setup.
-            earlier = [s for s in sentences if s.start < setup.start - 0.05]
-            if earlier and peak - earlier[-1].start <= 16.0:
-                new_start = earlier[-1].start
-                start_reason = ("Moved start back one sentence so the "
-                                "setup is included before the peak")
-            elif earlier:
-                # Previous sentence is far back: use the cue boundary
-                # closest to 7s before the peak instead.
-                boundary = _cue_boundary_before(ordered, peak - 3.0, peak - 12.0)
-                if boundary is not None:
-                    new_start = boundary
-                    start_reason = ("Moved start to a cue boundary before "
-                                    "the peak to include setup")
-                else:
+        # A "sentence" far longer than a clip is unpunctuated
+        # auto-caption run-on, not a setup/payoff unit: anchor on the
+        # peak and nearby cue boundaries instead of its far-off edges.
+        giant = containing is not None and (
+            containing.end - containing.start > max_seconds * 1.5
+            or containing.start < peak - max_seconds
+            or containing.end > peak + max_seconds)
+        if giant:
+            new_start, new_end = _peak_anchored("unpunctuated")
+            start_reason = ("Unpunctuated/long sentence around the peak; "
+                            "started at a cue boundary before the peak")
+            end_reason = ("Unpunctuated/long sentence around the peak; "
+                          "ended at a cue boundary after the peak")
+        else:
+            before = [s for s in sentences if s.end <= peak]
+            setup = containing or (before[-1] if before else None)
+            if setup is None or setup.start > peak:
+                # Speech only starts after the peak: there is no setup
+                # sentence to move to without losing the peak.
+                new_start = max(lo_bound, peak - 7.0)
+                start_reason = ("No setup sentence before the peak; "
+                                "started a few seconds before it")
+            else:
+                lead = peak - setup.start
+                if 3.0 <= lead <= 12.0:
                     new_start = setup.start
-                    start_reason = "Moved start to the setup sentence boundary"
-            else:
-                new_start = setup.start
-                start_reason = "Moved start to the setup sentence boundary"
-        else:  # lead > 12: very long setup sentence
-            boundary = _cue_boundary_before(ordered, peak - 3.0, peak - 12.0)
-            if boundary is not None and boundary > setup.start:
-                new_start = boundary
-                start_reason = ("Setup sentence is long; started at the cue "
-                                "boundary a few seconds before the peak")
-            else:
-                new_start = setup.start
-                start_reason = ("Moved start to the setup sentence boundary "
-                                f"({lead:.0f}s before the peak)")
+                    start_reason = ("Moved start to the setup sentence "
+                                    f"boundary ({lead:.0f}s before the peak)")
+                elif lead < 3.0:
+                    earlier = [s for s in sentences
+                               if s.start < setup.start - 0.05]
+                    if earlier and peak - earlier[-1].start <= 16.0:
+                        new_start = earlier[-1].start
+                        start_reason = ("Moved start back one sentence so "
+                                        "the setup is included before the peak")
+                    else:
+                        boundary = _cue_boundary_before(
+                            ordered, peak - 3.0, peak - 12.0)
+                        if boundary is not None:
+                            new_start = boundary
+                            start_reason = ("Moved start to a cue boundary "
+                                            "before the peak to include setup")
+                        else:
+                            new_start = setup.start
+                            start_reason = ("Moved start to the setup "
+                                            "sentence boundary")
+                else:  # lead > 12: very long setup sentence
+                    boundary = _cue_boundary_before(
+                        ordered, peak - 3.0, peak - 12.0)
+                    if boundary is not None and boundary > setup.start:
+                        new_start = boundary
+                        start_reason = ("Setup sentence is long; started at "
+                                        "the cue boundary a few seconds "
+                                        "before the peak")
+                    else:
+                        # Never jump to a far-off sentence start: that
+                        # is how the peak fell out of the window.
+                        new_start = max(lo_bound, peak - 7.0)
+                        start_reason = ("Setup sentence starts too far "
+                                        "before the peak; started a few "
+                                        "seconds before the peak")
 
-        # --- End: sentence end at/after the payoff. ---
-        payoff = containing or next(
-            (s for s in sentences if s.start >= peak), setup)
-        new_end = max(payoff.end, peak + 2.0)
-        end_reason = "Moved end to the payoff sentence end"
-        # If the payoff lands too soon after the peak, include the
-        # reaction/next sentence -- that is usually the retention beat.
-        if new_end - peak < 5.0:
-            following = [s for s in sentences if s.start >= payoff.end - 0.05]
-            if following and following[0].end - peak <= 22.0:
-                new_end = following[0].end
-                end_reason = ("Extended end through the reaction sentence "
-                                "after the payoff")
+            # --- End: sentence end at/after the payoff. ---
+            payoff = containing or next(
+                (s for s in sentences if s.start >= peak), setup)
+            if payoff is None:
+                new_end = peak + 13.0
+                end_reason = "No payoff sentence nearby; ended after the peak"
+            elif payoff.end > peak + max_seconds:
+                boundary = _cue_boundary_after(
+                    ordered, peak + 5.0, peak + max_seconds)
+                new_end = boundary if boundary is not None else peak + 13.0
+                end_reason = ("Payoff sentence runs long; ended at a cue "
+                                "boundary after the peak")
+            else:
+                new_end = max(payoff.end, peak + 2.0)
+                end_reason = "Moved end to the payoff sentence end"
+                if new_end - peak < 5.0:
+                    following = [s for s in sentences
+                                 if s.start >= payoff.end - 0.05]
+                    if following and following[0].end - peak <= 22.0:
+                        new_end = following[0].end
+                        end_reason = ("Extended end through the reaction "
+                                      "sentence after the payoff")
 
         # --- Length: grow to min_seconds with real speech first. ---
         if new_end - new_start < min_seconds:
@@ -1067,25 +1357,25 @@ def refine_window(start: float, end: float, peak_time: float,
                         and sentence.start - new_end <= 4.0:
                     new_end = sentence.end
                     end_reason = ("Extended end to the next sentence end "
-                                    f"to reach a {min_seconds:.0f}s minimum")
+                                  f"to reach a {min_seconds:.0f}s minimum")
                     if new_end - new_start >= min_seconds:
                         break
         if new_end - new_start < min_seconds:
             earlier = [s for s in sentences if s.end <= new_start + 0.05]
             for sentence in reversed(earlier):
                 if new_end - sentence.start <= max_seconds \
-                        and new_start - sentence.end <= 4.0:
+                        and new_start - sentence.end <= 4.0 \
+                        and sentence.start <= peak:
                     new_start = sentence.start
                     start_reason = ("Moved start back a sentence to reach "
                                     f"a {min_seconds:.0f}s minimum")
                     if new_end - new_start >= min_seconds:
                         break
-        # Still short (speech runs out): pad the end, bounded below.
         if new_end - new_start < min_seconds:
             new_end = new_start + min_seconds
             end_reason = f"Padded end to the {min_seconds:.0f}s minimum"
 
-        # --- Length: shrink to max_seconds on boundaries. ---
+        # --- Length: shrink to max_seconds on boundaries, keeping peak. ---
         if new_end - new_start > max_seconds:
             limit = new_start + max_seconds
             ends = [s.end for s in sentences
@@ -1103,8 +1393,13 @@ def refine_window(start: float, end: float, peak_time: float,
                 start_reason = (f"Trimmed start to a sentence boundary "
                                 f"within the {max_seconds:.0f}s maximum")
         if new_end - new_start > max_seconds:
+            # Hard trim around the peak, never from a far-off start.
+            new_start = max(new_start, peak - max_seconds / 3.0)
             new_end = new_start + max_seconds
-            end_reason = f"Hard-trimmed end to the {max_seconds:.0f}s maximum"
+            if new_end < peak + 2.0:
+                new_end = peak + 2.0
+                new_start = new_end - max_seconds
+            end_reason = f"Hard-trimmed to the {max_seconds:.0f}s maximum around the peak"
 
         # --- Trim edge silence (gaps over ~1.2s with no speech). ---
         inside = [c for c in ordered
@@ -1112,53 +1407,76 @@ def refine_window(start: float, end: float, peak_time: float,
         if inside:
             first_speech = min(_cue_start(c) for c in inside)
             last_speech = max(_cue_end(c) for c in inside)
-            if first_speech - new_start > _SILENCE_GAP:
+            if first_speech - new_start > _SILENCE_GAP \
+                    and first_speech - 0.3 <= peak:
                 new_start = max(lo_bound, first_speech - 0.3)
                 start_reason = "Trimmed leading silence to the first speech"
-            if new_end - last_speech > _SILENCE_GAP:
+            if new_end - last_speech > _SILENCE_GAP \
+                    and last_speech + 0.3 >= peak:
                 new_end = last_speech + 0.3
                 end_reason = "Trimmed trailing silence after the last speech"
     else:
-        # No speech at all: clamp length around the peak.
+        # No speech near the peak: clamp length around the peak.
         length = min(max(new_end - new_start, min_seconds), max_seconds)
         new_start = max(lo_bound, peak - length / 3.0)
         new_end = new_start + length
+        start_reason = "No speech nearby; anchored the window on the peak"
+        end_reason = "No speech nearby; anchored the window on the peak"
 
-    # --- Bounds and final sanity. ---
+    # --- Bounds, peak containment and length invariants. ---
     new_start = max(lo_bound, new_start)
     if hi_bound is not None:
         new_end = min(new_end, hi_bound)
         new_start = min(new_start, max(lo_bound, hi_bound - 1.0))
+    if not (new_start <= peak <= new_end):
+        length = min(max(original_end - original_start, min_seconds),
+                     max_seconds)
+        new_start = max(lo_bound, peak - length / 3.0)
+        new_end = new_start + length
+        if hi_bound is not None and new_end > hi_bound:
+            new_end = hi_bound
+            new_start = max(lo_bound, new_end - length)
+        start_reason = "Re-anchored the window on the peak"
+        end_reason = "Re-anchored the window on the peak"
     if new_end - new_start > max_seconds:
+        new_start = max(lo_bound, min(new_start, peak))
         new_end = new_start + max_seconds
+        if new_end < peak:
+            new_end = peak
+            new_start = max(lo_bound, new_end - max_seconds)
         if hi_bound is not None:
             new_end = min(new_end, hi_bound)
+    # Minimum length where the VOD bounds allow it (silence trimming or
+    # the duration bound may have shrunk the window below it).
+    if new_end - new_start < min_seconds:
+        new_end = new_start + min_seconds
+        if hi_bound is not None and new_end > hi_bound:
+            new_end = hi_bound
+            new_start = max(lo_bound, new_end - min_seconds)
+        if new_start > peak:  # shifting back must not lose the peak
+            new_start = peak
     if new_end <= new_start:
         new_end = new_start + 1.0
         if hi_bound is not None and new_end > hi_bound:
             new_end = hi_bound
             new_start = max(lo_bound, new_end - 1.0)
 
-    trimmed_leading = max(0.0, new_start - original_start) \
-        if sentences and _leading_silence(ordered, original_start, new_start) \
-        else 0.0
-    trimmed_trailing = max(0.0, original_end - new_end) \
-        if sentences and _trailing_silence(ordered, new_end, original_end) \
-        else 0.0
-    # If the start/end moved inward past silence, the trimmed amount is
-    # the silence that was at that edge of the original window.
-    if trimmed_leading == 0.0 and new_start > original_start:
+    trimmed_leading = 0.0
+    trimmed_trailing = 0.0
+    if sentences and new_start > original_start:
         first = next((c for c in ordered if _cue_end(c) > original_start),
                      None)
         if first is not None and _cue_start(first) - original_start > _SILENCE_GAP:
-            trimmed_leading = min(new_start, _cue_start(first)) - original_start
-    if trimmed_trailing == 0.0 and new_end < original_end:
+            trimmed_leading = max(
+                0.0, min(new_start, _cue_start(first)) - original_start)
+    if sentences and new_end < original_end:
         last = None
         for cue in ordered:
             if _cue_start(cue) < original_end:
                 last = cue
         if last is not None and original_end - _cue_end(last) > _SILENCE_GAP:
-            trimmed_trailing = original_end - max(new_end, _cue_end(last))
+            trimmed_trailing = max(
+                0.0, original_end - max(new_end, _cue_end(last)))
 
     info = {
         "original_start": round(original_start, 3),
@@ -1167,8 +1485,9 @@ def refine_window(start: float, end: float, peak_time: float,
         "refined_end": round(new_end, 3),
         "start_reason": start_reason,
         "end_reason": end_reason,
-        "trimmed_leading_silence": round(max(0.0, trimmed_leading), 3),
-        "trimmed_trailing_silence": round(max(0.0, trimmed_trailing), 3),
+        "trimmed_leading_silence": round(trimmed_leading, 3),
+        "trimmed_trailing_silence": round(trimmed_trailing, 3),
+        "contains_peak": bool(new_start <= peak <= new_end),
     }
     return round(new_start, 3), round(new_end, 3), info
 
@@ -1183,13 +1502,15 @@ def _cue_boundary_before(cues: Sequence[Any], latest: float,
     return min(candidates, key=lambda t: abs(t - target))
 
 
-def _leading_silence(cues: Sequence[Any], start: float, upto: float) -> bool:
-    return not any(_cue_end(c) > start and _cue_start(c) < upto for c in cues)
-
-
-def _trailing_silence(cues: Sequence[Any], from_time: float, end: float) -> bool:
-    return not any(_cue_end(c) > from_time and _cue_start(c) < end
-                   for c in cues)
+def _cue_boundary_after(cues: Sequence[Any], earliest: float,
+                        latest: float) -> Optional[float]:
+    """Cue end closest to earliest+8s within [earliest, latest]."""
+    candidates = [_cue_end(c) for c in cues
+                  if earliest <= _cue_end(c) <= latest]
+    if not candidates:
+        return None
+    target = earliest + 8.0
+    return min(candidates, key=lambda t: abs(t - target))
 
 
 # ---------------------------------------------------------------------------
@@ -1218,7 +1539,7 @@ def _anchor_interest(cue: Any) -> float:
     return score
 
 
-def propose_transcript_windows(cues: Sequence[Any], *,
+def propose_transcript_windows(cues: Any, *,
                                duration: Optional[float] = None,
                                max_candidates: int = 40) -> List[Dict[str, Any]]:
     """Propose candidate windows anchored on interesting speech.
@@ -1231,36 +1552,49 @@ def propose_transcript_windows(cues: Sequence[Any], *,
     or heavily overlap (IoU >= 0.3). Production-talk cues never anchor a
     proposal. Empty (or speech-free) cues return ``[]``.
 
+    Performance on long transcripts: cues are deduped/indexed once
+    (:class:`PreparedCues`), anchors are bucketed to the most
+    interesting cue per 10s (proposals dedupe peaks <20s apart anyway),
+    at most ``max(120, 6 * max_candidates)`` bucket winners are fully
+    refined/scored, and each of those touches only a bisect slice of
+    nearby cues. A synthetic 2h transcript with an interesting cue every
+    3s previously took >2 minutes; it now completes in seconds.
+
     Each result is ``{"start", "end", "peak_time", "transcript"}`` with
     times in source-VOD seconds and the deduped spoken transcript of the
     window.
     """
     if max_candidates <= 0:
         return []
-    ordered = sorted(
-        (c for c in (cues or []) if _cue_text(c).strip()),
-        key=lambda c: (_cue_start(c), _cue_end(c)),
-    )
-    if not ordered:
-        return []
-    ordered = dedupe_cues(ordered)
-    if not any(_spoken_text(_cue_text(c)) for c in ordered):
+    prepared = prepare_cues(cues)
+    if not prepared or not prepared.has_speech:
         return []
 
-    proposals: List[Tuple[float, Dict[str, Any]]] = []
-    for cue in ordered:
+    # Bucket anchors: best-interest cue per 10s bucket.
+    buckets: Dict[int, Tuple[float, Any]] = {}
+    for cue, spoken in zip(prepared.cues, prepared.spoken):
+        if not spoken:
+            continue
         interest = _anchor_interest(cue)
         if interest < 6.0:
             continue
+        bucket = int(_cue_start(cue) // 10.0)
+        if bucket not in buckets or interest > buckets[bucket][0]:
+            buckets[bucket] = (interest, cue)
+    anchors = sorted(buckets.values(),
+                     key=lambda item: (-item[0], _cue_start(item[1])))
+    anchors = anchors[:max(120, 6 * int(max_candidates))]
+
+    proposals: List[Tuple[float, Dict[str, Any]]] = []
+    for interest, cue in anchors:
         peak = _cue_start(cue) + min(1.0, max(0.0, _cue_end(cue)
                                                - _cue_start(cue)) / 2.0)
-        # Score/refine against nearby cues only (keeps 2h transcripts fast).
-        nearby = [c for c in ordered
-                  if _cue_end(c) > peak - 40.0 and _cue_start(c) < peak + 60.0]
         start, end, _info = refine_window(
-            peak - 8.0, peak + 18.0, peak, nearby, duration=duration)
+            peak - 8.0, peak + 18.0, peak, prepared, duration=duration)
+        if not (start <= peak <= end):
+            continue
         scored = score_candidate(
-            start=start, end=end, peak_time=peak, cues=nearby, tier=3)
+            start=start, end=end, peak_time=peak, cues=prepared, tier=3)
         if scored.word_count < _MIN_WORDS:
             continue
         # Anchor interest breaks the dilution of a long window.
@@ -1270,7 +1604,8 @@ def propose_transcript_windows(cues: Sequence[Any], *,
             "start": round(start, 3),
             "end": round(end, 3),
             "peak_time": round(peak, 3),
-            "transcript": _transcript_of(_window_cues(nearby, start, end)),
+            "transcript": _transcript_of(
+                _window_cues(prepared, start, end)),
         }))
 
     proposals.sort(key=lambda item: (-item[0], item[1]["peak_time"]))

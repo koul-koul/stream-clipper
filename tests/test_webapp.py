@@ -107,6 +107,13 @@ class WebAppTestCase(unittest.TestCase):
             mock.patch.object(clipper, "cut_vertical_reel", side_effect=_fake_cut),
             mock.patch.object(webapp, "detect_audio_energy_spikes_with_timeline",
                               return_value=audio_result),
+            # Deterministic "no transcript" path: when faster-whisper happens
+            # to be installed, unmocked candidate transcription downloads a
+            # model and these jobs time out instead of exercising the
+            # retention-unverified behaviour they assert.
+            mock.patch.object(
+                webapp, "transcribe_windows",
+                side_effect=webapp.CaptionsUnavailable("not installed in tests")),
         )
 
 
@@ -412,6 +419,233 @@ class TestJobLifecycle(WebAppTestCase):
         self.assertEqual(job["status"], "error")
         self.assertIn("private", job["error"].lower())
         self.assertNotIn("SECRET123", json.dumps(job))
+
+
+def _audio_window():
+    return SpikeWindow(
+        id="audio-001-30s", peak_time=30.0, clip_start=20.0, clip_end=40.0,
+        peak_rate_per_sec=-10.0, baseline_rate_per_sec=-30.0, multiplier=10.0,
+        message_count=0, sample_messages=["Audio peak"], source="audio")
+
+
+class TestRetentionHonesty(WebAppTestCase):
+    """Retention bar / strict mode must behave the way the UI describes."""
+
+    def _run_audio_job(self, settings):
+        def download(url, work_dir, max_height):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            video = work_dir / "vid.mp4"
+            video.write_bytes(b"fake")
+            return video, None, None  # no chat replay, no platform captions
+
+        patchers = self.patched_pipeline(
+            download, audio_result=([_audio_window()],
+                                    [{"t": 30.0, "db": -10.0}]))
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        status, data, _ = self.request("POST", "/api/jobs", {
+            "type": "url", "url": "https://vimeo.com/123456789",
+            "settings": settings})
+        self.assertEqual(status, 201)
+        return self.wait_job(data["id"])
+
+    def test_no_transcript_clips_are_labelled_unverified_not_passed(self):
+        # Subtitles off => no transcript => the bar cannot reject anything.
+        job = self._run_audio_job({"captions": "off", "retention_threshold": 100})
+        self.assertEqual(job["status"], "done", job)
+        self.assertEqual(len(job["clips"]), 1)  # cut despite threshold 100
+        self.assertTrue(job["retention_unverified"])
+        self.assertEqual(job["retention_outcome"], "unverified")
+        self.assertTrue(job["clips"][0]["retention_unverified"])
+        self.assertIsNone(job["clips"][0]["retention_passed"])
+        self.assertIn("unverified", job["message"])
+        self.assertNotIn("passed the retention bar", job["message"])
+        self.assertIn("not verified", job["quality_note"])
+
+    def test_strict_mode_honoured_in_audio_fallback(self):
+        job = self._run_audio_job({"require_both_signals": True})
+        self.assertEqual(job["status"], "done", job)
+        self.assertEqual(job["source"], "audio")
+        self.assertEqual(job["clips"], [])
+        self.assertEqual(job["spikes"], [])
+        self.assertEqual(job["retention_outcome"], "strict_no_chat")
+        self.assertIn("volume must match chat", job["quality_note"])
+        self.assertIn("Turn strict mode off", job["quality_note"])
+        # The excluded peak is still visible on the timeline.
+        self.assertEqual(job["timeline"], [{"t": 30.0, "count": 10.0}])
+
+    def test_no_spikes_is_not_labelled_retention_rejection(self):
+        def download(url, work_dir, max_height):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            video = work_dir / "vid.mp4"
+            video.write_bytes(b"fake")
+            chat = work_dir / "vid.chat.json"
+            chat.write_text(json.dumps(
+                [{"time": float(t * 6), "user": "v", "message": "hi"}
+                 for t in range(10)]))
+            return video, chat, None
+
+        patchers = self.patched_pipeline(download, audio_result=([], []))
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        status, data, _ = self.request("POST", "/api/jobs", {
+            "type": "url", "url": "https://www.youtube.com/watch?v=quiet",
+            "settings": {"captions": "off"}})
+        job = self.wait_job(data["id"])
+        self.assertEqual(job["status"], "done", job)
+        self.assertEqual(job["clips"], [])
+        self.assertEqual(job["rejected_candidates"], [])
+        self.assertEqual(job["retention_outcome"], "no_candidates")
+        # No misleading "no moment passed the bar" / unverified note.
+        self.assertIsNone(job["quality_note"])
+        self.assertIn("no chat spikes", job["message"])
+
+    def test_outcome_and_selection_status_distinguish_overflow(self):
+        overflow = {"retention_passed": True}
+        below = {"retention_passed": False}
+        self.assertEqual(webapp._selection_status(overflow), "passed_overflow")
+        self.assertEqual(webapp._selection_status(below), "below_bar")
+        self.assertEqual(
+            webapp._retention_outcome(5, [overflow], unverified=False),
+            "selected_with_overflow")
+        self.assertEqual(
+            webapp._retention_outcome(0, [overflow], unverified=False),
+            "passed_overflow")
+        self.assertEqual(
+            webapp._retention_outcome(0, [below], unverified=False),
+            "all_rejected")
+        self.assertEqual(
+            webapp._retention_outcome(0, [], unverified=True), "no_candidates")
+        self.assertEqual(
+            webapp._retention_outcome(2, [], unverified=True), "unverified")
+
+    def test_frontend_contract_static(self):
+        root = Path(__file__).resolve().parent.parent / "frontend"
+        html = (root / "index.html").read_text(encoding="utf-8")
+        js = (root / "app.js").read_text(encoding="utf-8")
+        css = (root / "styles.css").read_text(encoding="utf-8")
+        # Hint and behaviour agree: bar only applies with a transcript.
+        self.assertNotIn("rejected, however loud they are. Lower it only", html)
+        self.assertIn("transcript",
+                      html.split('id="set-retention-threshold"')[1][:600])
+        self.assertIn("no chat replay", html)  # strict-mode consequence
+        # JS reads the unverified flag/outcome and never injects user data
+        # as HTML.
+        self.assertIn("retention_unverified", js)
+        self.assertIn("retention_outcome", js)
+        self.assertIn("strict_no_chat", js)
+        self.assertNotIn("innerHTML", js)
+        # Mobile badges wrap/stack instead of overflowing the card.
+        self.assertIn("flex-wrap: wrap", css.split(".clip-badges {")[1][:300])
+        small = css.split("@media (max-width: 480px)")[1]
+        self.assertIn(".clip-badges", small)
+        self.assertIn("flex-direction: column", small)
+
+
+class TestBackendFixPassContract(WebAppTestCase):
+    def test_karaoke_highlight_settings_defaults_and_fallback(self):
+        settings = webapp.validate_settings({})
+        self.assertTrue(settings["caption_highlight"])
+        self.assertEqual(settings["caption_highlight_color"], "#FFD700")
+        self.assertEqual(settings["caption_highlight_colour"], "#FFD700")
+        custom = webapp.validate_settings(
+            {"caption_highlight": False, "caption_highlight_color": "#112233"})
+        self.assertFalse(custom["caption_highlight"])
+        self.assertEqual(custom["caption_highlight_color"], "#112233")
+        preset = webapp.validate_settings({"caption_highlight_colour": "cyan"})
+        self.assertEqual(preset["caption_highlight_color"], "#00E5FF")
+        # Invalid colour falls back to yellow, never fails the job.
+        bad = webapp.validate_settings({"caption_highlight_color": "bogus"})
+        self.assertEqual(bad["caption_highlight_color"], "#FFD700")
+        with self.assertRaises(webapp.ValidationError):
+            webapp.validate_settings({"caption_highlight": "yes"})
+
+    def test_transcribe_whole_pool_not_first_twenty(self):
+        windows = [SpikeWindow(
+            id=f"audio-{i:03d}-{i * 100}s", peak_time=float(i * 100),
+            clip_start=float(i * 100 - 10), clip_end=float(i * 100 + 10),
+            peak_rate_per_sec=-10.0, baseline_rate_per_sec=-30.0,
+            multiplier=5.0, message_count=0, sample_messages=[],
+            source="audio") for i in range(1, 41)]  # 40-candidate pool
+        captured = {}
+
+        def fake_transcribe(video_path, spans):
+            captured["spans"] = spans
+            return []
+        job = {"settings": webapp.validate_settings({}), "is_demo": False,
+               "_caption_path": None, "id": "testjob"}
+        with mock.patch.object(webapp, "transcribe_windows",
+                               side_effect=fake_transcribe), \
+                mock.patch.object(webapp, "_update_job", lambda *a, **k: None):
+            cues, status, _note, coverage = webapp._resolve_captions(
+                job, Path("vid.mp4"), windows)
+        # All 40 candidates transcribed (was: first 20), coverage exact.
+        self.assertEqual(len(captured["spans"]), 40)
+        self.assertEqual(coverage, captured["spans"])
+        self.assertEqual(cues, [])
+        self.assertEqual(status, "whisper")  # heard silence = evidence
+
+    def test_unverified_reason_and_strict_fields_in_payload(self):
+        # Reuse the audio-fallback shape: no chat, no captions.
+        def download(url, work_dir, max_height):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            video = work_dir / "vid.mp4"
+            video.write_bytes(b"fake")
+            return video, None, None
+        patchers = self.patched_pipeline(
+            download, audio_result=([_audio_window()],
+                                    [{"t": 30.0, "db": -10.0}]))
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        status, data, _ = self.request("POST", "/api/jobs", {
+            "type": "url", "url": "https://vimeo.com/123456789",
+            "settings": {"captions": "off",
+                         "caption_highlight_color": "#112233"}})
+        self.assertEqual(status, 201)
+        job = self.wait_job(data["id"])
+        self.assertTrue(job["retention_unverified"])
+        self.assertIn("retention bar did not reject",
+                      job["retention_unverified_reason"])
+        self.assertFalse(job["strict_volume_match"])
+        self.assertIsNone(job["strict_volume_match_note"])
+        clip = job["clips"][0]
+        self.assertTrue(clip["retention_unverified"])
+        self.assertIn("retention bar did not reject",
+                      clip["retention_unverified_reason"])
+        # Topic/context keys always present (None until retention fills).
+        self.assertIn("topic_label", clip)
+        self.assertIn("context_reason", clip)
+        self.assertIn("topic_label", job["spikes"][0])
+        # Karaoke config threaded settings -> clipper -> queue -> payload.
+        self.assertTrue(clip["caption_highlight"])
+        self.assertEqual(clip["caption_highlight_color"], "#112233")
+        self.assertEqual(job["settings"]["caption_highlight_color"], "#112233")
+
+    def test_strict_audio_fallback_payload_fields(self):
+        def download(url, work_dir, max_height):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            video = work_dir / "vid.mp4"
+            video.write_bytes(b"fake")
+            return video, None, None
+        patchers = self.patched_pipeline(
+            download, audio_result=([_audio_window()],
+                                    [{"t": 30.0, "db": -10.0}]))
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        status, data, _ = self.request("POST", "/api/jobs", {
+            "type": "url", "url": "https://vimeo.com/123456789",
+            "settings": {"require_both_signals": True}})
+        job = self.wait_job(data["id"])
+        self.assertEqual(job["clips"], [])
+        self.assertTrue(job["strict_volume_match"])
+        self.assertIn("volume must match chat",
+                      job["strict_volume_match_note"])
+        self.assertFalse(job["retention_unverified"])
+        self.assertIsNone(job["retention_unverified_reason"])
 
 
 class TestAudioLabellingUnit(unittest.TestCase):

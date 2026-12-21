@@ -143,7 +143,7 @@
                   <option value="whisper">Whisper (local transcription)</option>
                   <option value="off">Off</option>
                 </select>
-                <p class="hint">Burned into each clip with word highlighting. Without platform captions (e.g. Twitch), Auto transcribes candidate moments with optional faster-whisper if installed.</p>
+                <p class="hint">Burned into each clip word by word, with the currently spoken word highlighted. Without platform captions (e.g. Twitch), Auto transcribes candidate moments with optional faster-whisper if installed. Off also turns off the retention check below — there is no transcript to score.</p>
               </div>
               <div class="field">
                 <label for="set-caption-style">Subtitle style</label>
@@ -151,6 +151,29 @@
                   <option value="bold" selected>Bold</option>
                   <option value="minimal">Minimal</option>
                 </select>
+              </div>
+              <div class="field">
+                <label for="set-caption-highlight">Karaoke word highlight</label>
+                <select id="set-caption-highlight">
+                  <option value="true" selected>On — spoken word highlighted</option>
+                  <option value="false">Off — plain captions</option>
+                </select>
+                <p class="hint">Captions are burned in word by word; the word being spoken lights up in the highlight colour.</p>
+              </div>
+              <div class="field">
+                <label for="set-caption-highlight-colour">Highlight colour</label>
+                <div class="colour-row">
+                  <div class="colour-presets" role="group" aria-label="Highlight colour presets">
+                    <button type="button" class="colour-swatch is-selected" data-colour="#FFD700" style="--swatch:#FFD700" aria-label="Yellow" aria-pressed="true"></button>
+                    <button type="button" class="colour-swatch" data-colour="#FFFFFF" style="--swatch:#FFFFFF" aria-label="White" aria-pressed="false"></button>
+                    <button type="button" class="colour-swatch" data-colour="#8CD2E6" style="--swatch:#8CD2E6" aria-label="Soft blue" aria-pressed="false"></button>
+                    <button type="button" class="colour-swatch" data-colour="#5FB878" style="--swatch:#5FB878" aria-label="Green" aria-pressed="false"></button>
+                    <button type="button" class="colour-swatch" data-colour="#E0657A" style="--swatch:#E0657A" aria-label="Rose" aria-pressed="false"></button>
+                  </div>
+                  <input id="set-caption-highlight-colour" type="color" value="#ffd700" aria-label="Custom highlight colour">
+                  <span class="colour-value" id="caption-highlight-colour-value">#FFD700</span>
+                </div>
+                <p class="hint">Default yellow. Pick a preset or choose any colour.</p>
               </div>
               <div class="field">
                 <label for="set-motion">Motion graphics</label>
@@ -172,11 +195,12 @@
                   <option value="false" selected>No — volume-only clips fill remaining slots</option>
                   <option value="true">Yes — only clip volume spikes that match chat</option>
                 </select>
+                <p class="hint">Strict: volume-only moments are never cut. If a stream has no chat replay, that means no clips at all.</p>
               </div>
               <div class="field">
                 <label for="set-retention-threshold">Retention bar (0–100)</label>
                 <input id="set-retention-threshold" type="number" min="0" max="100" step="1" value="45">
-                <p class="hint">Moments scoring below this are rejected, however loud they are. Lower it only if you want the best available anyway.</p>
+                <p class="hint">Only applies when a transcript is available (platform captions or Whisper): then moments below this are rejected, however loud they are. Without a transcript the bar cannot reject anything — retention is labelled unverified and clips are ranked by chat/volume only.</p>
               </div>
               <div class="field">
                 <label for="set-max-height">Maximum height</label>
@@ -200,7 +224,7 @@
     <!-- How it works -->
     <ol class="how" aria-label="How it works">
       <li><span class="how-num">1</span><div><strong>Paste a link</strong><span>YouTube, Twitch, or any VOD yt-dlp can read.</span></div></li>
-      <li><span class="how-num">2</span><div><strong>We find moments worth watching</strong><span>Chat, volume, speech, hook and story scored for retention; weak moments are rejected with reasons.</span></div></li>
+      <li><span class="how-num">2</span><div><strong>We find moments worth watching</strong><span>Chat, volume, speech, hook and story scored for retention when a transcript is available; weak moments are rejected with reasons, otherwise clips are labelled unverified.</span></div></li>
       <li><span class="how-num">3</span><div><strong>Review your Reels</strong><span>9:16 clips with captions and motion, ready to download.</span></div></li>
     </ol>
 
@@ -238,7 +262,7 @@
         <span class="demo-tag" id="results-demo-tag" hidden>Synthetic demo</span>
       </div>
       <p class="source-banner" id="source-banner" aria-live="polite"></p>
-      <p class="quality-note" id="quality-note" hidden></p>
+      <p class="quality-note" id="quality-note" aria-live="polite" hidden></p>
 
       <div class="empty-state card" id="empty-state" hidden>
         <span class="empty-art" aria-hidden="true">
@@ -278,9 +302,8 @@
           <h3 id="rejected-heading">Rejected moments</h3>
           <p class="rejected-count" id="rejected-count"></p>
         </div>
-        <p class="rejected-note">
-          These candidates were found but not cut — they did not clear the retention bar,
-          so there is no video for them.
+        <p class="rejected-note" id="rejected-note">
+          These candidates were found but not cut, so there is no video for them.
         </p>
         <ul class="rejected-list" id="rejected-list"></ul>
       </section>

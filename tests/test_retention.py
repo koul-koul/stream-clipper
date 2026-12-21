@@ -7,6 +7,7 @@ never carry a window with no real moment in it.
 """
 
 import json
+import time
 import unittest
 
 from src.captions import Cue
@@ -161,7 +162,7 @@ class TestSemanticScoring(unittest.TestCase):
             {"retention_score", "retention_breakdown", "retention_passed",
              "retention_threshold", "retention_reasons", "rejection_reasons",
              "hook_text", "transcript_excerpt", "word_count",
-             "words_per_second", "unique_ratio"})
+             "words_per_second", "unique_ratio", "missing_signals"})
         self.assertEqual(set(data["retention_breakdown"]),
                          {"chat", "volume", "speech", "semantic", "story"})
         self.assertEqual(data["retention_threshold"], DEFAULT_THRESHOLD)
@@ -170,12 +171,13 @@ class TestSemanticScoring(unittest.TestCase):
             self.assertGreaterEqual(value, 0.0)
             self.assertLessEqual(value, 100.0)
 
-    def test_chat_unavailable_renormalised_not_zeroed(self):
+    def test_chat_unavailable_imputed_not_zeroed(self):
         # No chat replay: a good story still passes on speech/semantic/story.
         score = score_candidate(start=0, end=24, peak_time=12,
                                 cues=hook_story_cues(), tier=3,
                                 chat_multiplier=None, volume_multiplier=1.6)
         self.assertEqual(score.chat, 0.0)
+        self.assertEqual(score.missing_signals, ["chat"])
         self.assertTrue(score.passed, score.to_dict())
 
     def test_default_dataclass_and_threshold(self):
@@ -313,6 +315,143 @@ class TestDedupeCues(unittest.TestCase):
                          "Wait what happened here tonight")
         score = score_candidate(start=0, end=6, peak_time=3, cues=cues)
         self.assertEqual(score.word_count, 5)
+
+
+class TestPeakContainmentAndCaptionStyles(unittest.TestCase):
+    def test_refine_unpunctuated_giant_sentence_contains_peak(self):
+        # One unpunctuated cue spanning the VOD: previously peak=2000
+        # refined to 0-45s, a window not containing the peak at all.
+        cues = [Cue(0, 3600, " ".join(f"word{j}" for j in range(5000)))]
+        start, end, info = refine_window(1990, 2010, 2000, cues,
+                                         duration=3600)
+        self.assertLessEqual(start, 2000)
+        self.assertGreaterEqual(end, 2000)
+        self.assertTrue(info["contains_peak"])
+        self.assertGreaterEqual(end - start, 15.0)
+        self.assertLessEqual(end - start, 45.0)
+
+    def test_refine_unpunctuated_cues_contains_peak(self):
+        cues = [Cue(i, i + 4,
+                    f"segment{i} alpha bravo charlie delta echo foxtrot")
+                for i in range(0, 3600, 4)]
+        start, end, info = refine_window(1990, 2010, 2000, cues,
+                                         duration=3600)
+        self.assertLessEqual(start, 2000)
+        self.assertGreaterEqual(end, 2000)
+        self.assertTrue(info["contains_peak"])
+        self.assertLessEqual(end - start, 45.0)
+
+    def test_lowercase_unpunctuated_story_not_penalised(self):
+        lines = [
+            "Wait, hold on, listen to this story from last night.",
+            "I walked into the studio and Drake handed me ten thousand dollars.",
+            "I said no way, what happened, why are you giving me this?",
+            "He laughed and said the bet was finally over, I had won.",
+            "Everyone in the room screamed and he gave money to my brother too.",
+        ]
+        punctuated = score_candidate(
+            start=0, end=20, peak_time=10,
+            cues=[Cue(i * 4, i * 4 + 4, text)
+                  for i, text in enumerate(lines)],
+            volume_multiplier=2.0)
+        lowercase = score_candidate(
+            start=0, end=20, peak_time=10,
+            cues=[Cue(i * 4, i * 4 + 4, text.lower().rstrip(".!?"))
+                  for i, text in enumerate(lines)],
+            volume_multiplier=2.0)
+        # Same story, auto-caption styling: story score at parity
+        # (previously ~16 points lower), still passes.
+        self.assertGreaterEqual(lowercase.story, punctuated.story - 5.0)
+        self.assertTrue(lowercase.passed, lowercase.to_dict())
+
+    def test_hook_quote_comes_from_inside_window(self):
+        # First cue straddles the clip start; its early words (the
+        # hooky part) were spoken before the clip and must not be
+        # quoted as the hook or counted in the transcript.
+        cues = [
+            Cue(0, 10, "wait hold on no way ten thousand dollars "
+                       "yesterday story"),
+            Cue(10, 20, "then we walked around the room talking about "
+                        "ordinary things today"),
+        ]
+        score = score_candidate(start=9, end=20, peak_time=12, cues=cues)
+        self.assertNotIn("ten thousand", score.transcript_excerpt.lower())
+        self.assertNotIn("ten thousand", score.hook_text.lower())
+        self.assertIn(score.hook_text.lower().strip(".!?"),
+                      score.transcript_excerpt.lower())
+
+    def test_production_phrases_not_double_counted(self):
+        # "production team" is one occurrence, not "production" plus
+        # "production team" (which double-penalised and vetoed sooner).
+        cues = [Cue(0, 20, "Wait, the production team told me yesterday "
+                            "that Drake gave ten thousand dollars and "
+                            "everyone laughed about the bet finally.")]
+        score = score_candidate(start=0, end=20, peak_time=10, cues=cues,
+                                volume_multiplier=2.0)
+        self.assertNotIn("Production talk, not a viewer moment",
+                         " ".join(score.rejection_reasons))
+        self.assertTrue(score.passed, score.to_dict())
+
+    def test_pass_guarantees_min_length_and_hook(self):
+        # A great 10s moment does not pass as a clip below 15s.
+        short = score_candidate(start=0, end=10, peak_time=5,
+                                cues=hook_story_cues(),
+                                volume_multiplier=3.0)
+        self.assertFalse(short.passed)
+        self.assertIn("minimum clip length",
+                      " ".join(short.rejection_reasons))
+        # Repetitive filler with no quotable hook does not pass either.
+        filler = [Cue(i * 4, i * 4 + 4, "yeah yeah yeah yeah yeah")
+                  for i in range(5)]
+        score = score_candidate(start=0, end=20, peak_time=10,
+                                cues=filler, volume_multiplier=9.0)
+        self.assertFalse(score.passed)
+        self.assertEqual(score.hook_text, "")
+
+    def test_missing_signals_no_free_ride(self):
+        # Both signals missing (transcript proposal) must not outscore
+        # the same window with a real weak volume signal by a wide
+        # renormalisation margin; missing signals are imputed neutrally.
+        cues = hook_story_cues()
+        both_missing = score_candidate(start=0, end=24, peak_time=12,
+                                       cues=cues, tier=3)
+        weak_volume = score_candidate(start=0, end=24, peak_time=12,
+                                      cues=cues, tier=3,
+                                      volume_multiplier=1.2)
+        self.assertEqual(both_missing.missing_signals, ["chat", "volume"])
+        self.assertLess(abs(both_missing.total - weak_volume.total), 6.0)
+
+    def test_chat_bonus_requires_actual_spike(self):
+        # Excited sample messages with no chat spike (multiplier 0)
+        # must not manufacture a chat score.
+        score = score_candidate(
+            start=0, end=24, peak_time=12, cues=hook_story_cues(),
+            tier=3, chat_multiplier=0.0, volume_multiplier=2.0,
+            sample_messages=["OMG!!!", "NO WAY", "CLIP IT"])
+        self.assertEqual(score.chat, 0.0)
+
+
+class TestProposalPerformance(unittest.TestCase):
+    def test_two_hour_transcript_proposals_fast(self):
+        # Regression: every cue interesting, 2h at one cue/3s. This
+        # took >2 minutes with full-transcript rescans per anchor.
+        cues = [
+            Cue(t, t + 3,
+                f"Wait what happened yesterday person{i} gave ten "
+                f"thousand dollars and everyone laughed at story{i}")
+            for i, t in enumerate(range(0, 7200, 3))
+        ]
+        started = time.monotonic()
+        windows = propose_transcript_windows(cues, duration=7200)
+        elapsed = time.monotonic() - started
+        self.assertTrue(windows)
+        for window in windows:
+            self.assertLessEqual(window["start"], window["peak_time"])
+            self.assertGreaterEqual(window["end"], window["peak_time"])
+        # Generous, non-flaky bound: orders of magnitude under the old
+        # time, well above the ~1-2s observed.
+        self.assertLess(elapsed, 10.0,
+                        f"2h proposals took {elapsed:.1f}s")
 
 
 if __name__ == "__main__":

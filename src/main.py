@@ -18,7 +18,7 @@ from .fetch_stream import (
 )
 from .fusion import fuse_spikes
 from .retention import DEFAULT_THRESHOLD
-from .selection import evaluate_candidates
+from .selection import allocate_candidate_pool, evaluate_candidates
 from .instagram_publisher import publish_reel_from_queue
 
 
@@ -106,27 +106,39 @@ def _load_cues(caption_path):
 
 def _select_and_cut(video_path, chat_windows, audio_windows, cues,
                     captions_status, source, duration, out_dir, mode,
-                    top, threshold, meta):
+                    top, threshold, meta, volume_available=None):
     """Fuse tiers, retention-score, cut only passing clips, explain rest."""
-    fused = fuse_spikes(chat_windows, audio_windows,
-                        max_clips=max(top * 4, 20))
+    # Fuse uncapped, then allocate the candidate pool per tier: capping
+    # fusion output tier-first let 20 chat spikes fill the pool and
+    # starve tier-3 volume-only moments before they were ever scored.
+    fused = fuse_spikes(chat_windows, audio_windows, max_clips=None)
+    fused_by_id = {f.window.id: f.to_dict() for f in fused}
+    pool = allocate_candidate_pool(
+        [f.window for f in fused], fused_by_id, max(top * 4, 20))
+    pool_ids = {w.id for w in pool}
+    fused = [f for f in fused if f.window.id in pool_ids]
+    fused_by_id = {f.window.id: f.to_dict() for f in fused}
+    coverage = None
     if not cues and fused:
-        # No platform captions (typical Twitch VOD): transcribe only the
-        # candidate windows locally if faster-whisper is installed.
-        spans = [(max(0.0, f.window.clip_start - 25.0),
-                  f.window.clip_end + 25.0) for f in fused]
+        # No platform captions (typical Twitch VOD): transcribe the
+        # whole allocated candidate pool locally if faster-whisper is
+        # installed, and report the exact coverage so any candidate
+        # outside it is retention-unverified, not vetoed for low speech.
+        spans = [(max(0.0, w.clip_start - 25.0), w.clip_end + 25.0)
+                 for w in pool]
         try:
             cues = transcribe_windows(video_path, spans)
+            coverage = spans
             if cues:
                 captions_status = "whisper"
                 print(f"Transcribed {len(cues)} caption cue(s) around "
                       "candidate moments with local Whisper.")
         except CaptionsUnavailable as exc:
             print(f"No transcript available: {exc}")
-    fused_by_id = {f.window.id: f.to_dict() for f in fused}
     selected, retention_by_id, rejected, quality_note = evaluate_candidates(
-        [f.window for f in fused], fused_by_id, cues, source, duration,
-        top=top, threshold=threshold)
+        pool, fused_by_id, cues, source, duration,
+        top=top, threshold=threshold, transcript_coverage=coverage,
+        volume_available=volume_available)
     for item in rejected:
         print(f"Rejected {item['id']} at {item['peak_time']:.0f}s "
               f"(retention {item.get('retention_score')}): "
@@ -270,7 +282,8 @@ def main() -> None:
         _select_and_cut(
             Path(video_path), chat_windows, audio_windows, cues,
             captions_status, source, duration, Path(args.out), args.mode,
-            args.top, args.retention_threshold, meta)
+            args.top, args.retention_threshold, meta,
+            volume_available=True)  # audio energy was analysed above
         return
 
     if args.command == "clip":
@@ -294,7 +307,8 @@ def main() -> None:
         _select_and_cut(
             video_path, windows, [], cues, captions_status, "chat",
             duration, Path(args.out), args.mode, args.top,
-            args.retention_threshold, meta)
+            args.retention_threshold, meta,
+            volume_available=False)  # no audio analysis in clip mode
         return
 
     if args.command == "publish":

@@ -48,10 +48,13 @@ try:  # normal package import: python -m src.webapp
         load_source_metadata,
         parse_youtube_live_chat,
     )
-    from .captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_audio, transcribe_windows
+    from .captions import (
+        DEFAULT_HIGHLIGHT_COLOUR, CaptionsUnavailable, normalise_highlight_colour,
+        parse_srt, parse_vtt, transcribe_audio, transcribe_windows,
+    )
     from .fusion import fuse_spikes
     from .retention import DEFAULT_THRESHOLD
-    from .selection import RETENTION_FIELDS as _RETENTION_FIELDS, evaluate_candidates as _evaluate_candidates_impl
+    from .selection import RETENTION_FIELDS as _RETENTION_FIELDS, allocate_candidate_pool, evaluate_candidates as _evaluate_candidates_impl
     from .instagram_publisher import publish_reel_from_queue
     from .main import create_synthetic_demo_assets
     from .platforms import PlatformInfo, detect_platform
@@ -69,10 +72,13 @@ except ImportError:  # pragma: no cover - direct `python src/webapp.py` fallback
         load_source_metadata,
         parse_youtube_live_chat,
     )
-    from src.captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_audio, transcribe_windows
+    from src.captions import (
+        DEFAULT_HIGHLIGHT_COLOUR, CaptionsUnavailable, normalise_highlight_colour,
+        parse_srt, parse_vtt, transcribe_audio, transcribe_windows,
+    )
     from src.fusion import fuse_spikes
     from src.retention import DEFAULT_THRESHOLD
-    from src.selection import RETENTION_FIELDS as _RETENTION_FIELDS, evaluate_candidates as _evaluate_candidates_impl
+    from src.selection import RETENTION_FIELDS as _RETENTION_FIELDS, allocate_candidate_pool, evaluate_candidates as _evaluate_candidates_impl
     from src.instagram_publisher import publish_reel_from_queue
     from src.main import create_synthetic_demo_assets
     from src.platforms import PlatformInfo, detect_platform
@@ -108,17 +114,28 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     # settings so the frontend contract is stable.
     "captions": "auto",        # off | auto (platform, else whisper) | whisper
     "caption_style": "bold",   # bold | minimal
+    # Word-by-word karaoke captions are built in and on by default: the
+    # currently-spoken word is highlighted amber-yellow. Colour accepts
+    # #RRGGBB hex or a named preset; invalid values fall back to yellow.
+    "caption_highlight": True,
+    "caption_highlight_color": DEFAULT_HIGHLIGHT_COLOUR,  # "#FFD700"
+    "caption_highlight_colour": DEFAULT_HIGHLIGHT_COLOUR,  # alias, kept in sync
     "motion": "subtle",        # off | subtle | bold
     # Signal fusion tiers (src/fusion.py, coordinator-integrated):
     # 1) volume+chat, 2) chat-only, 3) volume-only filling remaining slots.
     # require_both_signals=True is the strict mode: volume must correspond
-    # to a chat spike (no tier-3 clips when chat data exists).
+    # to a chat spike (no tier-3 clips when chat data exists, and no clips
+    # at all in the audio fallback, where there is no chat to match).
     # Coordinator mapping to fuse_spikes(): require_both_signals ->
     # require_correspondence, volume_sensitivity -> min_volume_multiplier.
     "require_both_signals": False,
     "volume_sensitivity": 1.5,  # min audio multiplier to count as a volume spike
-    # Retention-first v2: candidates scoring below this (0-100) are rejected
-    # even if they are the loudest/chat-spikiest moments. Quality vetoes tier.
+    # Retention-first v2: when a transcript is available, candidates scoring
+    # below this (0-100) are rejected even if they are the loudest/
+    # chat-spikiest moments. Without a transcript (subtitles off, or no
+    # platform captions and no faster-whisper) the bar cannot reject
+    # anything: clips are cut on chat/volume signals and the job/clips are
+    # labelled retention_unverified. The UI hint says exactly this.
     "retention_threshold": DEFAULT_THRESHOLD,
 }
 
@@ -153,6 +170,22 @@ def _new_job(job_type: str, settings: Dict[str, Any],
         "clips": [],
         "rejected_candidates": [],
         "quality_note": None,
+        # Per-job retention honesty flags (additive): True when the
+        # retention bar could not be applied to (some) selected clips
+        # because no/partial transcript was available. Per-clip copies
+        # live on spikes/clips/rejected_candidates.
+        "retention_unverified": False,
+        "retention_unverified_reason": None,
+        # Strict "volume must match chat" echo + explanation when it
+        # excluded volume-only moments (incl. the audio fallback).
+        "strict_volume_match": bool(settings.get("require_both_signals")),
+        "strict_volume_match_note": None,
+        # Additive retention contract (see _retention_outcome): True when
+        # no transcript was available so the retention bar could not reject
+        # anything; retention_outcome distinguishes no_candidates /
+        # all_rejected / unverified / selected / selected_with_overflow /
+        # strict_no_chat so the UI never mislabels an empty result.
+        "retention_outcome": None,
         "timeline": [],        # chat buckets [{t, count}]
         "audio_timeline": [],  # audio RMS buckets [{t, db}] when available
         # True when the platform provided caption tracks for this download.
@@ -254,6 +287,17 @@ def validate_settings(raw: Any) -> Dict[str, Any]:
                     f"settings.{key} must be one of: {', '.join(allowed)}."
                 )
             settings[key] = raw[key]
+    if "caption_highlight" in raw:
+        if not isinstance(raw["caption_highlight"], bool):
+            raise ValidationError("settings.caption_highlight must be true or false.")
+        settings["caption_highlight"] = raw["caption_highlight"]
+    # Accept both spellings; invalid colours fall back to yellow rather
+    # than failing the job (normalise_highlight_colour).
+    for key in ("caption_highlight_color", "caption_highlight_colour"):
+        if key in raw:
+            colour = normalise_highlight_colour(raw[key])
+            settings["caption_highlight_color"] = colour
+            settings["caption_highlight_colour"] = colour
     if "require_both_signals" in raw:
         if not isinstance(raw["require_both_signals"], bool):
             raise ValidationError("settings.require_both_signals must be true or false.")
@@ -368,9 +412,22 @@ def _audio_timeline(windows: List[SpikeWindow]) -> List[Dict[str, Any]]:
     ]
 
 
+# Upper bound on candidate windows sent to Whisper. The candidate pool
+# itself is capped at max(top*4, 20) <= 80 by fusion, so in practice
+# every pooled candidate is transcribed; the bound only guards direct
+# callers with a larger list (stride-sampled, see below).
+MAX_TRANSCRIBE_WINDOWS = 80
+
+
 def _resolve_captions(job: Dict[str, Any], video_path: Path,
                       windows: Optional[List[SpikeWindow]] = None):
-    """Return (cues, status, note).
+    """Return (cues, status, note, transcript_coverage).
+
+    ``transcript_coverage`` is None when cues cover the whole video
+    (platform captions / full transcription) or when no transcription
+    happened at all; otherwise it is the list of (start, end) spans
+    actually transcribed, so selection can mark candidates outside
+    them retention-unverified instead of vetoing them as low-speech.
 
     Platform captions first in auto mode. Without them (typical Twitch
     VOD), transcribe only candidate windows with optional faster-whisper
@@ -382,18 +439,26 @@ def _resolve_captions(job: Dict[str, Any], video_path: Path,
     """
     mode = job["settings"].get("captions", "auto")
     if mode == "off":
-        return [], "none", "Captions off."
+        return [], "none", "Captions off.", None
     caption_path = job.get("_caption_path")
     if mode == "auto" and caption_path and Path(caption_path).is_file():
         text = Path(caption_path).read_text(encoding="utf-8", errors="ignore")
         cues = parse_vtt(text) if str(caption_path).lower().endswith(".vtt") else parse_srt(text)
         if cues:
-            return cues, "platform", f"Burning in {len(cues)} platform caption cue(s)."
+            return cues, "platform", f"Burning in {len(cues)} platform caption cue(s).", None
     if windows and not job.get("is_demo"):
-        # Windows arrive fusion-ranked (tier, then combined score);
-        # transcribe the whole candidate pool so no candidate is scored
-        # as 'low speech' merely because it was never transcribed.
-        ranked = list(windows)[:20]
+        # Transcribe the WHOLE candidate pool (bounded by the pool cap,
+        # <=80), not just the first 20: candidates beyond an arbitrary
+        # transcription cut used to be scored as 'low speech' without
+        # ever being heard. If a caller hands us more than the bound,
+        # stride-sample across the tier-ranked pool so tail tiers
+        # (volume-only) still get transcribed, and report the exact
+        # coverage spans so the rest are flagged unverified, not vetoed.
+        ranked = list(windows)
+        if len(ranked) > MAX_TRANSCRIBE_WINDOWS:
+            step = (len(ranked) - 1) / (MAX_TRANSCRIBE_WINDOWS - 1)
+            ranked = [ranked[round(i * step)]
+                      for i in range(MAX_TRANSCRIBE_WINDOWS)]
         spans = [(max(0.0, w.clip_start - 25.0), w.clip_end + 25.0)
                  for w in ranked]
         _update_job(job, stage="captioning",
@@ -402,28 +467,86 @@ def _resolve_captions(job: Dict[str, Any], video_path: Path,
         try:
             cues = transcribe_windows(video_path, spans)
         except CaptionsUnavailable as exc:
-            return [], "none", f"No captions: {exc}"
+            return [], "none", f"No captions: {exc}", None
         except Exception:
-            return [], "none", "Candidate transcription failed; clips cut without captions."
+            return [], "none", "Candidate transcription failed; clips cut without captions.", None
         if cues:
             return cues, "whisper", (
                 f"Transcribed {len(cues)} caption cue(s) around candidate "
-                "moments with local Whisper.")
-        return [], "none", "No speech detected around candidate moments; no captions burned in."
+                "moments with local Whisper."), spans
+        # Transcribed and heard no speech: that IS evidence, so return
+        # the coverage -- covered candidates are scored (and vetoed as
+        # low-speech) rather than labelled unverified.
+        return [], "whisper", (
+            "No speech detected around candidate moments; "
+            "no captions burned in."), spans
     if mode == "whisper":
         _update_job(job, stage="captioning",
                     message="Transcribing speech locally (first run downloads the model)…")
         try:
             cues = transcribe_audio(video_path)
         except CaptionsUnavailable as exc:
-            return [], "none", f"No captions: {exc}"
+            return [], "none", f"No captions: {exc}", None
         except Exception:
-            return [], "none", "Transcription failed; clips cut without captions."
+            return [], "none", "Transcription failed; clips cut without captions.", None
         if cues:
-            return cues, "whisper", f"Burning in {len(cues)} transcribed caption cue(s)."
-        return [], "none", "No speech detected; no captions burned in."
+            return cues, "whisper", f"Burning in {len(cues)} transcribed caption cue(s).", None
+        # Full transcription heard no speech anywhere: covered, scored.
+        return [], "whisper", "No speech detected; no captions burned in.", [(0.0, 1e18)]
     return [], "none", ("No platform captions available for this video; "
-                         "install faster-whisper for local candidate transcription.")
+                         "install faster-whisper for local candidate transcription."), None
+
+
+def _selection_status(item: Dict[str, Any]) -> str:
+    """Additive per-candidate label for rejected_candidates entries.
+
+    A moment that passed the retention bar but ranked below the clip limit
+    is overflow, not a bar failure, and must not be presented as one.
+    """
+    if item.get("selection_status") in (
+            "passed_overflow", "below_bar", "unverified", "near_duplicate"):
+        return str(item["selection_status"])
+    if item.get("retention_unverified"):
+        return "unverified"
+    if any("near-duplicate" in str(r).lower()
+           for r in item.get("rejection_reasons") or []):
+        return "near_duplicate"
+    return "passed_overflow" if item.get("retention_passed") is True else "below_bar"
+
+
+def _retention_outcome(selected_count: int, rejected: List[Dict[str, Any]],
+                       unverified: bool) -> str:
+    """One-word summary of how retention selection ended, for the UI.
+
+    no_candidates (nothing crossed the spike threshold) is deliberately
+    distinct from all_rejected (candidates existed, none cleared the bar)
+    and from selected_with_overflow (some passed but were not cut).
+    """
+    if selected_count:
+        if unverified:
+            return "unverified"
+        if any(_selection_status(item) == "passed_overflow" for item in rejected):
+            return "selected_with_overflow"
+        return "selected"
+    if rejected:
+        if all(_selection_status(item) == "passed_overflow" for item in rejected):
+            return "passed_overflow"
+        return "all_rejected"
+    return "no_candidates"
+
+
+def _finish_without_clips(job: Dict[str, Any], source: str,
+                          timeline: List[Dict[str, Any]],
+                          audio_timeline: Optional[List[Dict[str, Any]]],
+                          outcome: str, note: str) -> None:
+    """Finish a job with no clips for a stated reason (strict mode)."""
+    _update_job(job, stage="done", source=source, spikes=[], clips=[],
+                rejected_candidates=[], quality_note=note,
+                retention_unverified=False, retention_unverified_reason=None,
+                retention_outcome=outcome,
+                strict_volume_match=True, strict_volume_match_note=note,
+                timeline=timeline, audio_timeline=audio_timeline or [],
+                message=note)
 
 
 def _finish_with_windows(job: Dict[str, Any], video_path: Path,
@@ -432,21 +555,48 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
                          audio_timeline: Optional[List[Dict[str, Any]]] = None,
                          fused: Optional[List[Any]] = None,
                          duration: Optional[float] = None,
-                         allow_transcript: bool = True) -> None:
+                         allow_transcript: bool = True,
+                         strict_note: Optional[str] = None) -> None:
     """Retention-score candidates, cut only those that pass, explain rest."""
     settings = job["settings"]
     fused_by_id = {f.window.id: f.to_dict() for f in (fused or [])}
     if fused:
         windows = [f.window for f in fused]
-    cues, captions_status, caption_note = _resolve_captions(job, video_path, windows)
+    cues, captions_status, caption_note, coverage = _resolve_captions(
+        job, video_path, windows)
     _update_job(job, stage="detecting_chat" if source == "chat" else "detecting_audio",
-                message="Scoring candidate moments for retention "
-                        "(speech, hook, story, chat, volume)…")
+                message=("Scoring candidate moments for retention "
+                         "(speech, hook, story, chat, volume)…" if cues else
+                         "No transcript available, so retention cannot be "
+                         "verified; ranking candidates by chat/volume only…"))
     selected, retention_by_id, rejected, quality_note = _evaluate_candidates_impl(
         windows, fused_by_id, cues, source, duration,
         top=settings["top"],
         threshold=float(settings.get("retention_threshold", DEFAULT_THRESHOLD)),
-        allow_transcript=allow_transcript)
+        allow_transcript=allow_transcript,
+        transcript_coverage=coverage)
+    # Honest retention state: without a transcript (or for candidates
+    # outside the transcribed spans) the bar rejected nothing, whatever
+    # the threshold setting says. Selection flags those candidates
+    # explicitly; transcribed silence is scored, not unverified.
+    # The per-job flag describes the clips actually cut (or, when none
+    # were, the candidates): unverified overflow behind verified
+    # selections is reported in quality_note, not by mislabelling
+    # verified clips as unverified.
+    _flag_pool = list(retention_by_id.values()) or list(rejected)
+    unverified_reason = next(
+        (data.get("retention_unverified_reason") or quality_note
+         for data in _flag_pool
+         if data.get("retention_unverified")), None)
+    unverified = unverified_reason is not None
+    rejected = [{**item, "selection_status": _selection_status(item)}
+                for item in rejected]
+    outcome = _retention_outcome(len(selected), rejected, unverified)
+    if outcome == "no_candidates":
+        # Selection's generic note ("no moment passed the bar" / the
+        # unverified explanation) would mislabel a job where nothing even
+        # crossed the spike threshold; the empty-state message says so.
+        quality_note = None
     spikes = []
     for win in selected:
         d = _spike_dict(win)
@@ -456,15 +606,29 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
                     "source"):
             if key in fused_d:
                 d[key] = fused_d[key]
-        for key in _RETENTION_FIELDS:
-            if key in retention_by_id.get(win.id, {}):
-                d[key] = retention_by_id[win.id][key]
+        # Additive fused fields (e.g. topic/context) pass through too.
+        for key, value in fused_d.items():
+            d.setdefault(key, value)
+        # All retention fields pass through unchanged, including
+        # topic_label/context_reason and future additive fields.
+        d.update(retention_by_id.get(win.id, {}))
+        d.setdefault("retention_unverified", False)
+        d.setdefault("retention_unverified_reason", None)
+        d.setdefault("topic_label", None)
+        d.setdefault("context_reason", None)
         spikes.append(d)
     _update_job(job, source=source, spikes=spikes,
                 timeline=timeline, audio_timeline=audio_timeline or [],
-                rejected_candidates=rejected, quality_note=quality_note)
+                rejected_candidates=rejected, quality_note=quality_note,
+                retention_unverified=bool(unverified),
+                retention_unverified_reason=unverified_reason,
+                retention_outcome=outcome,
+                strict_volume_match=bool(settings.get("require_both_signals")),
+                strict_volume_match_note=strict_note)
     if not selected:
-        if quality_note and cues:
+        if rejected and quality_note:
+            # Candidates existed and the bar (not the spike threshold)
+            # is why nothing was cut.
             message = quality_note
         elif source == "chat":
             message = (
@@ -483,14 +647,20 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
     clips_dir = WEB_OUTPUT_DIR / job["id"] / "clips"
     kind = "chat spike" if source == "chat" else "audio peak"
     _update_job(job, stage="cutting",
-                message=f"Cutting {len(selected)} vertical clip(s) that passed "
-                        f"the retention bar… {caption_note}")
+                message=(f"Cutting {len(selected)} vertical clip(s) — retention "
+                         f"unverified (no transcript, so the bar did not apply)… "
+                         f"{caption_note}" if unverified else
+                         f"Cutting {len(selected)} vertical clip(s) that passed "
+                         f"the retention bar… {caption_note}"))
     queue_path = build_review_queue(
         video_path=video_path, windows=selected,
         output_dir=clips_dir, mode=settings["mode"],
         fused_by_id=fused_by_id, caption_cues=cues,
         captions_status=captions_status,
         caption_style=settings.get("caption_style", "bold"),
+        caption_highlight=settings.get("caption_highlight", True),
+        caption_highlight_color=settings.get(
+            "caption_highlight_color", DEFAULT_HIGHLIGHT_COLOUR),
         motion=settings.get("motion", "subtle"),
         source_title=job.get("_source_title", ""),
         streamer=job.get("_streamer", ""),
@@ -513,7 +683,7 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
         captions_status_item = item.get("captions_status")
         if captions_status_item not in ("platform", "whisper", "none"):
             captions_status_item = "none"
-        clips.append({
+        clip = {
             "id": item.get("id"),
             "filename": filename,
             "peak_time": item.get("peak_time"),
@@ -534,13 +704,35 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
             "captions_status": captions_status_item,
             "srt_url": _sidecar_url(".srt", "srt_filename"),
             "vtt_url": _sidecar_url(".vtt", "vtt_filename"),
-        })
-    done_message = (
-        f"Done — {len(clips)} clip(s) passed the retention bar and were cut, "
-        "ranked by retention score (chat+volume, chat-only and volume-only "
-        f"tiers feed that score). {caption_note} Review before publishing.")
-    if quality_note:
-        done_message += f" {quality_note}"
+        }
+        # Additive queue fields (topic_label, context_reason, caption
+        # highlight config, future retention fields) pass through
+        # unchanged; only server-side paths stay behind.
+        for key, value in item.items():
+            if key not in clip and key not in (
+                    "source_video", "clip_file", "srt_filename",
+                    "vtt_filename"):
+                clip[key] = value
+        clip.setdefault("retention_unverified", False)
+        clip.setdefault("retention_unverified_reason", None)
+        clip.setdefault("topic_label", None)
+        clip.setdefault("context_reason", None)
+        clips.append(clip)
+    if unverified:
+        done_message = (
+            f"Done — {len(clips)} clip(s) were cut. Retention unverified: "
+            "the retention bar did not reject any moment for the "
+            "unverified clip(s) because speech/hook quality could not "
+            f"be checked. {caption_note} Review before publishing.")
+    else:
+        done_message = (
+            f"Done — {len(clips)} clip(s) passed the retention bar and were cut, "
+            "ranked by retention score (chat+volume, chat-only and volume-only "
+            f"tiers feed that score). {caption_note} Review before publishing.")
+        if quality_note:
+            done_message += f" {quality_note}"
+    if strict_note:
+        done_message += f" {strict_note}"
     _update_job(
         job, stage="done", clips=clips, message=done_message,
         _queue_path=str(queue_path), _clips_dir=str(clips_dir),
@@ -583,26 +775,48 @@ def _detect_from_chat(job: Dict[str, Any], video_path: Path,
     except Exception:
         audio_timeline = []
     if not windows and settings.get("require_both_signals"):
-        _finish_with_windows(job, video_path, [], "chat",
-                             _chat_timeline(messages, duration),
-                             audio_timeline=audio_timeline, fused=[],
-                             duration=duration, allow_transcript=False)
+        # Strict mode: volume-only moments are never cut, and there is no
+        # chat spike for a volume peak to match. Say that plainly instead
+        # of a generic "no spikes" (volume peaks may well exist).
+        note = (
+            "No chat spikes crossed the threshold, and strict mode "
+            "(\"volume must match chat\") excludes volume-only clips, so "
+            "nothing was cut"
+            + (" even though volume peaks were found. " if audio_windows
+               else ". ")
+            + "Lower the spike multiplier, or turn strict mode off to let "
+              "volume-only clips fill the slots.")
+        _finish_without_clips(job, "chat", _chat_timeline(messages, duration),
+                              audio_timeline, "strict_no_chat", note)
         return
     # Priority tiers: 1 chat+volume, 2 chat-only, 3 volume-only filling
     # remaining slots (strict toggle excludes tier 3). Pool is capped at
     # max(top*4, 20): a busy VOD can have 100+ chat spikes, and every
     # pooled candidate needs transcript coverage to be scored fairly.
+    # Fuse uncapped, then allocate per tier so chat spikes cannot fill
+    # the pool and starve tier-3 volume-only moments before scoring.
     fused = fuse_spikes(
         windows, audio_windows,
         min_volume_multiplier=settings.get("volume_sensitivity", 1.5),
         require_correspondence=bool(settings.get("require_both_signals")),
-        max_clips=max(settings["top"] * 4, 20),
+        max_clips=None,
     )
-    _finish_with_windows(job, video_path, [f.window for f in fused], "chat",
-                         _chat_timeline(messages, duration),
-                         audio_timeline=audio_timeline, fused=fused,
-                         duration=duration,
-                         allow_transcript=not settings.get("require_both_signals"))
+    _pool = allocate_candidate_pool(
+        [f.window for f in fused],
+        {f.window.id: f.to_dict() for f in fused},
+        max(settings["top"] * 4, 20))
+    _pool_ids = {w.id for w in _pool}
+    fused = [f for f in fused if f.window.id in _pool_ids]
+    _finish_with_windows(
+        job, video_path, [f.window for f in fused], "chat",
+        _chat_timeline(messages, duration),
+        audio_timeline=audio_timeline, fused=fused, duration=duration,
+        allow_transcript=not settings.get("require_both_signals"),
+        strict_note=(
+            'Strict mode ("volume must match chat") is on: volume-only '
+            "(tier 3) moments were excluded; volume only boosts a "
+            "matching chat spike."
+            if settings.get("require_both_signals") else None))
 
 
 def _detect_from_audio(job: Dict[str, Any], video_path: Path, duration: float,
@@ -621,6 +835,21 @@ def _detect_from_audio(job: Dict[str, Any], video_path: Path, duration: float,
         top_n=max(settings["top"] * 4, 20),
         video_duration=duration,
     )
+    if settings.get("require_both_signals"):
+        # Strict mode honoured in the fallback too: with no chat replay
+        # there is nothing for a volume spike to match, so no volume-only
+        # clips are cut. The timeline still shows the peaks that were
+        # excluded, and the note explains how to get clips anyway.
+        note = (
+            f"{reason} Strict mode (\"volume must match chat\") is on, and "
+            "without chat replay no volume spike can match a chat spike, "
+            "so no clips were cut"
+            + (" even though audio peaks were found. " if windows else ". ")
+            + "Turn strict mode off in clip settings to cut volume-only "
+              "clips, or use a VOD with chat replay.")
+        _finish_without_clips(job, "audio", _audio_timeline(windows),
+                              audio_timeline, "strict_no_chat", note)
+        return
     fused = fuse_spikes([], windows,
                         min_volume_multiplier=settings.get("volume_sensitivity", 1.5),
                         max_clips=max(settings["top"] * 4, 20))
