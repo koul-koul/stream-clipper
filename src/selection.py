@@ -376,6 +376,20 @@ def evaluate_candidates(windows: List[SpikeWindow],
             threshold=threshold)
         data = result.to_dict()
         data["window_refinement"] = refinement
+        if getattr(result, "retention_unverified", False):
+            # [music]-only caption fallback from score_candidate: not a
+            # verified pass. Route to the unverified list with no score,
+            # ranked by tier, honestly labelled.
+            note = (data.get("context_reason")
+                    or _UNVERIFIED_REASONS["no_speech_in_transcript"])
+            unverified.append((win, tier, {
+                **_unverified_data(
+                    threshold, "no_speech_in_transcript", note),
+                "window_refinement": refinement,
+                "context_reason": note,
+                "missing_signals": data.get("missing_signals", []),
+            }))
+            continue
         data["retention_unverified"] = False
         data["retention_unverified_reason"] = None
         data["retention_unverified_code"] = None
@@ -490,13 +504,13 @@ def evaluate_candidates(windows: List[SpikeWindow],
     if unverified_selected:
         note_parts.append(
             f"{len(unverified_selected)} selected clip(s) are "
-            "retention-unverified because speech around them was not "
-            "transcribed")
+            "retention-unverified because speech around them could not "
+            "be verified from captions")
     if unverified_overflow:
         note_parts.append(
             f"{len(unverified_overflow)} candidate(s) could not be "
-            "retention-verified because speech around them was not "
-            "transcribed")
+            "retention-verified because speech around them could not "
+            "be verified from captions")
     if selected_items or unverified_selected:
         note = ("; ".join(note_parts) + ". See rejected moments for why."
                 if note_parts else None)
