@@ -182,6 +182,7 @@ class TestValidation(WebAppTestCase):
     def test_settings_defaults_include_captions_motion(self):
         settings = webapp.validate_settings({})
         self.assertEqual(settings["captions"], "auto")
+        self.assertEqual(settings["retention_threshold"], 45.0)
         self.assertEqual(settings["caption_style"], "bold")
         self.assertEqual(settings["motion"], "subtle")
         settings = webapp.validate_settings(
@@ -199,7 +200,19 @@ class TestJobLifecycle(WebAppTestCase):
             video.write_bytes(b"fake")
             chat = _spiky_chat(work_dir / "vid.chat.json")
             captions = work_dir / "vid.en.srt"
-            captions.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n")
+            captions.write_text(
+                "1\n00:00:08,000 --> 00:00:11,000\n"
+                "Wait, hold on, watch what happens next.\n\n"
+                "2\n00:00:11,000 --> 00:00:14,000\n"
+                "I told everyone this shot was impossible.\n\n"
+                "3\n00:00:14,000 --> 00:00:17,000\n"
+                "Oh my god, did that really just happen?\n\n"
+                "4\n00:00:17,000 --> 00:00:20,000\n"
+                "Everyone is laughing, that was the craziest play!\n\n"
+                "5\n00:00:20,000 --> 00:00:23,000\n"
+                "That is why you never give up in this game.\n\n"
+                "6\n00:00:23,000 --> 00:00:26,000\n"
+                "I still cannot believe we actually won that.\n")
             return video, chat, captions
 
         patchers = self.patched_pipeline(download)
@@ -241,9 +254,13 @@ class TestJobLifecycle(WebAppTestCase):
         self.assertEqual(clip["signals"], ["chat"])
         self.assertEqual(clip["combined_score"], clip["chat_score"])
         self.assertIn("chat spike", clip["caption"])
-        self.assertEqual(clip["captions_status"], "none")  # until captions agent wires in
+        self.assertEqual(clip["captions_status"], "platform")
+        self.assertTrue(clip["retention_passed"], clip)
+        self.assertGreaterEqual(clip["retention_score"], 45)
+        self.assertIn("semantic", clip["retention_breakdown"])
+        self.assertTrue(clip["hook_text"])
         self.assertIsNotNone(clip["srt_url"])  # sidecar next to clip is detected
-        self.assertIsNone(clip["vtt_url"])
+        self.assertIsNotNone(clip["vtt_url"])
 
         # Clip file + Range seeking + sidecar serving.
         status, raw, headers = self.request("GET", clip["video_url"])
@@ -256,7 +273,7 @@ class TestJobLifecycle(WebAppTestCase):
         self.assertTrue(headers.get("Content-Range", "").startswith("bytes 0-3/"))
         status, raw, headers = self.request("GET", clip["srt_url"])
         self.assertEqual(status, 200)
-        self.assertIn(b"hello", raw)
+        self.assertIn(b"impossible", raw)
         # Traversal / unknown files are refused.
         status, _d, _h = self.request(
             "GET", f"/api/jobs/{job['id']}/clips/..%2F..%2Fsecret.mp4")

@@ -48,8 +48,10 @@ try:  # normal package import: python -m src.webapp
         load_source_metadata,
         parse_youtube_live_chat,
     )
-    from .captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_audio
+    from .captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_audio, transcribe_windows
     from .fusion import fuse_spikes
+    from .retention import DEFAULT_THRESHOLD
+    from .selection import RETENTION_FIELDS as _RETENTION_FIELDS, evaluate_candidates as _evaluate_candidates_impl
     from .instagram_publisher import publish_reel_from_queue
     from .main import create_synthetic_demo_assets
     from .platforms import PlatformInfo, detect_platform
@@ -67,8 +69,10 @@ except ImportError:  # pragma: no cover - direct `python src/webapp.py` fallback
         load_source_metadata,
         parse_youtube_live_chat,
     )
-    from src.captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_audio
+    from src.captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_audio, transcribe_windows
     from src.fusion import fuse_spikes
+    from src.retention import DEFAULT_THRESHOLD
+    from src.selection import RETENTION_FIELDS as _RETENTION_FIELDS, evaluate_candidates as _evaluate_candidates_impl
     from src.instagram_publisher import publish_reel_from_queue
     from src.main import create_synthetic_demo_assets
     from src.platforms import PlatformInfo, detect_platform
@@ -113,6 +117,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     # require_correspondence, volume_sensitivity -> min_volume_multiplier.
     "require_both_signals": False,
     "volume_sensitivity": 1.5,  # min audio multiplier to count as a volume spike
+    # Retention-first v2: candidates scoring below this (0-100) are rejected
+    # even if they are the loudest/chat-spikiest moments. Quality vetoes tier.
+    "retention_threshold": DEFAULT_THRESHOLD,
 }
 
 # ---------------------------------------------------------------------------
@@ -144,6 +151,8 @@ def _new_job(job_type: str, settings: Dict[str, Any],
         "settings": settings,
         "spikes": [],
         "clips": [],
+        "rejected_candidates": [],
+        "quality_note": None,
         "timeline": [],        # chat buckets [{t, count}]
         "audio_timeline": [],  # audio RMS buckets [{t, db}] when available
         # True when the platform provided caption tracks for this download.
@@ -252,6 +261,9 @@ def validate_settings(raw: Any) -> Dict[str, Any]:
     if "volume_sensitivity" in raw:
         settings["volume_sensitivity"] = _check_number(
             "volume_sensitivity", raw["volume_sensitivity"], 1.0, 10.0)
+    if "retention_threshold" in raw:
+        settings["retention_threshold"] = _check_number(
+            "retention_threshold", raw["retention_threshold"], 0.0, 100.0)
     return settings
 
 
@@ -278,7 +290,7 @@ def _signal_fields(source: str, multiplier: Any,
         return getattr(carrier, name, None)
 
     signals = _get("signals")
-    if signals not in (["chat"], ["chat", "volume"], ["volume"]):
+    if signals not in (["chat"], ["chat", "volume"], ["volume"], []):
         signals = ["volume"] if source == "audio" else ["chat"]
     chat_score = _get("chat_score")
     if chat_score is None and source == "chat":
@@ -291,10 +303,11 @@ def _signal_fields(source: str, multiplier: Any,
         # Pre-fusion defaults: chat windows are tier 2, audio-only tier 3.
         # Tier 1 (volume+chat) only comes from fuse_spikes.
         tier = 3 if source == "audio" else 2
-    priority_label = _get("priority_label") or {
-        # Same strings as src/fusion.py _PRIORITY_LABELS.
-        1: "Chat + volume", 2: "Chat only", 3: "Volume only",
-    }[tier]
+    priority_label = _get("priority_label") or (
+        "Transcript moment" if source == "transcript" else {
+            # Same strings as src/fusion.py _PRIORITY_LABELS.
+            1: "Chat + volume", 2: "Chat only", 3: "Volume only",
+        }[tier])
     return {
         "signals": signals,
         "chat_score": chat_score,
@@ -355,10 +368,18 @@ def _audio_timeline(windows: List[SpikeWindow]) -> List[Dict[str, Any]]:
     ]
 
 
-def _resolve_captions(job: Dict[str, Any], video_path: Path):
-    """Return (cues, status, note). Platform captions in auto mode; whisper
-    only when explicitly chosen (model download on first use). Never fails
-    the job: unavailable captions degrade to a labelled 'none'."""
+def _resolve_captions(job: Dict[str, Any], video_path: Path,
+                      windows: Optional[List[SpikeWindow]] = None):
+    """Return (cues, status, note).
+
+    Platform captions first in auto mode. Without them (typical Twitch
+    VOD), transcribe only candidate windows with optional faster-whisper
+    when installed, so retention scoring has real speech without
+    transcribing a multi-hour VOD. Explicit whisper mode with no
+    candidate windows falls back to full transcription. Never fails the
+    job: unavailable captions degrade to a labelled 'none' and clips are
+    marked retention-unverified.
+    """
     mode = job["settings"].get("captions", "auto")
     if mode == "off":
         return [], "none", "Captions off."
@@ -368,7 +389,27 @@ def _resolve_captions(job: Dict[str, Any], video_path: Path):
         cues = parse_vtt(text) if str(caption_path).lower().endswith(".vtt") else parse_srt(text)
         if cues:
             return cues, "platform", f"Burning in {len(cues)} platform caption cue(s)."
-        return [], "none", "Platform caption track was empty; no captions burned in."
+    if windows and not job.get("is_demo"):
+        # Windows arrive fusion-ranked (tier, then combined score);
+        # transcribe the whole candidate pool so no candidate is scored
+        # as 'low speech' merely because it was never transcribed.
+        ranked = list(windows)[:20]
+        spans = [(max(0.0, w.clip_start - 25.0), w.clip_end + 25.0)
+                 for w in ranked]
+        _update_job(job, stage="captioning",
+                    message="Transcribing speech around candidate moments "
+                            "locally (first run downloads the model)…")
+        try:
+            cues = transcribe_windows(video_path, spans)
+        except CaptionsUnavailable as exc:
+            return [], "none", f"No captions: {exc}"
+        except Exception:
+            return [], "none", "Candidate transcription failed; clips cut without captions."
+        if cues:
+            return cues, "whisper", (
+                f"Transcribed {len(cues)} caption cue(s) around candidate "
+                "moments with local Whisper.")
+        return [], "none", "No speech detected around candidate moments; no captions burned in."
     if mode == "whisper":
         _update_job(job, stage="captioning",
                     message="Transcribing speech locally (first run downloads the model)…")
@@ -382,33 +423,50 @@ def _resolve_captions(job: Dict[str, Any], video_path: Path):
             return cues, "whisper", f"Burning in {len(cues)} transcribed caption cue(s)."
         return [], "none", "No speech detected; no captions burned in."
     return [], "none", ("No platform captions available for this video; "
-                         "choose Whisper captions to transcribe speech locally.")
+                         "install faster-whisper for local candidate transcription.")
 
 
 def _finish_with_windows(job: Dict[str, Any], video_path: Path,
                          windows: List[SpikeWindow], source: str,
                          timeline: List[Dict[str, Any]],
                          audio_timeline: Optional[List[Dict[str, Any]]] = None,
-                         fused: Optional[List[Any]] = None) -> None:
-    """Cut clips for detected windows (or finish empty, honestly labelled)."""
+                         fused: Optional[List[Any]] = None,
+                         duration: Optional[float] = None,
+                         allow_transcript: bool = True) -> None:
+    """Retention-score candidates, cut only those that pass, explain rest."""
     settings = job["settings"]
     fused_by_id = {f.window.id: f.to_dict() for f in (fused or [])}
     if fused:
-        windows = [f.window for f in fused]  # already tier-ranked
-        spikes = []
-        for f in fused:
-            d = _spike_dict(f.window)
-            d.update({k: fused_by_id[f.window.id][k] for k in
-                      ("signals", "tier", "priority_label", "chat_score",
-                       "volume_score", "combined_score", "audio_peak_time", "source")})
-            spikes.append(d)
-    else:
-        windows = _sort_windows(windows)
-        spikes = [_spike_dict(w) for w in windows]
+        windows = [f.window for f in fused]
+    cues, captions_status, caption_note = _resolve_captions(job, video_path, windows)
+    _update_job(job, stage="detecting_chat" if source == "chat" else "detecting_audio",
+                message="Scoring candidate moments for retention "
+                        "(speech, hook, story, chat, volume)…")
+    selected, retention_by_id, rejected, quality_note = _evaluate_candidates_impl(
+        windows, fused_by_id, cues, source, duration,
+        top=settings["top"],
+        threshold=float(settings.get("retention_threshold", DEFAULT_THRESHOLD)),
+        allow_transcript=allow_transcript)
+    spikes = []
+    for win in selected:
+        d = _spike_dict(win)
+        fused_d = fused_by_id.get(win.id, {})
+        for key in ("signals", "tier", "priority_label", "chat_score",
+                    "volume_score", "combined_score", "audio_peak_time",
+                    "source"):
+            if key in fused_d:
+                d[key] = fused_d[key]
+        for key in _RETENTION_FIELDS:
+            if key in retention_by_id.get(win.id, {}):
+                d[key] = retention_by_id[win.id][key]
+        spikes.append(d)
     _update_job(job, source=source, spikes=spikes,
-                timeline=timeline, audio_timeline=audio_timeline or [])
-    if not windows:
-        if source == "chat":
+                timeline=timeline, audio_timeline=audio_timeline or [],
+                rejected_candidates=rejected, quality_note=quality_note)
+    if not selected:
+        if quality_note and cues:
+            message = quality_note
+        elif source == "chat":
             message = (
                 "Chat replay was loaded, but no chat spikes passed the threshold, "
                 "so no clips were cut. Try lowering the multiplier or min messages "
@@ -424,11 +482,11 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
 
     clips_dir = WEB_OUTPUT_DIR / job["id"] / "clips"
     kind = "chat spike" if source == "chat" else "audio peak"
-    cues, captions_status, caption_note = _resolve_captions(job, video_path)
     _update_job(job, stage="cutting",
-                message=f"Cutting {len(windows)} vertical clip(s) from {kind}s… {caption_note}")
+                message=f"Cutting {len(selected)} vertical clip(s) that passed "
+                        f"the retention bar… {caption_note}")
     queue_path = build_review_queue(
-        video_path=video_path, windows=windows,
+        video_path=video_path, windows=selected,
         output_dir=clips_dir, mode=settings["mode"],
         fused_by_id=fused_by_id, caption_cues=cues,
         captions_status=captions_status,
@@ -437,6 +495,7 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
         source_title=job.get("_source_title", ""),
         streamer=job.get("_streamer", ""),
         platform=job.get("_platform_name", ""),
+        retention_by_id=retention_by_id,
     )
     queue = json.loads(Path(queue_path).read_text(encoding="utf-8"))
     clips = []
@@ -445,24 +504,22 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
         stem = Path(filename).stem
 
         def _sidecar_url(ext: str, queue_key: str) -> Optional[str]:
-            # Prefer an explicit sidecar filename from the queue (written by
-            # the captions integration); else detect <clip-stem>.srt/.vtt
-            # sitting next to the clip.
             named = Path(str(item.get(queue_key, ""))).name
             candidate = named if named.endswith(ext) else f"{stem}{ext}"
             if candidate and (clips_dir / candidate).is_file():
                 return f"/api/jobs/{job['id']}/clips/{quote(candidate)}"
             return None
 
-        captions_status = item.get("captions_status")
-        if captions_status not in ("platform", "whisper", "none"):
-            captions_status = "none"
+        captions_status_item = item.get("captions_status")
+        if captions_status_item not in ("platform", "whisper", "none"):
+            captions_status_item = "none"
         clips.append({
             "id": item.get("id"),
             "filename": filename,
             "peak_time": item.get("peak_time"),
             "clip_start": item.get("clip_start"),
             "clip_end": item.get("clip_end"),
+            "duration": item.get("duration"),
             "multiplier": item.get("multiplier"),
             "message_count": item.get("message_count"),
             "caption": item.get("caption"),
@@ -472,18 +529,20 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
             "status": item.get("status", "pending_review"),
             "source": item.get("source", source),
             "video_url": f"/api/jobs/{job['id']}/clips/{quote(filename)}",
-            # Burned-in subtitle provenance + sidecars. "none"/null until the
-            # captions integration (src/captions.py) fills them in.
             **_signal_fields(item.get("source", source), item.get("multiplier"), item),
-            "captions_status": captions_status,
+            **{k: item.get(k) for k in _RETENTION_FIELDS if k in item},
+            "captions_status": captions_status_item,
             "srt_url": _sidecar_url(".srt", "srt_filename"),
             "vtt_url": _sidecar_url(".vtt", "vtt_filename"),
         })
+    done_message = (
+        f"Done — {len(clips)} clip(s) passed the retention bar and were cut, "
+        "ranked by retention score (chat+volume, chat-only and volume-only "
+        f"tiers feed that score). {caption_note} Review before publishing.")
+    if quality_note:
+        done_message += f" {quality_note}"
     _update_job(
-        job, stage="done", clips=clips,
-        message=(f"Done — {len(clips)} clip(s) cut from {kind}s, ranked "
-                 "chat+volume first, then chat-only, then volume-only. "
-                 f"{caption_note} Review before publishing."),
+        job, stage="done", clips=clips, message=done_message,
         _queue_path=str(queue_path), _clips_dir=str(clips_dir),
     )
 
@@ -517,7 +576,7 @@ def _detect_from_chat(job: Dict[str, Any], video_path: Path,
             video_path=video_path,
             before_seconds=settings["before"],
             after_seconds=settings["after"],
-            top_n=max(settings["top"] * 2, 10),
+            top_n=max(settings["top"] * 4, 20),
             video_duration=duration,
         )
         _update_job(job, _audio_windows=[_spike_dict(w) for w in audio_windows])
@@ -526,19 +585,24 @@ def _detect_from_chat(job: Dict[str, Any], video_path: Path,
     if not windows and settings.get("require_both_signals"):
         _finish_with_windows(job, video_path, [], "chat",
                              _chat_timeline(messages, duration),
-                             audio_timeline=audio_timeline, fused=[])
+                             audio_timeline=audio_timeline, fused=[],
+                             duration=duration, allow_transcript=False)
         return
     # Priority tiers: 1 chat+volume, 2 chat-only, 3 volume-only filling
-    # remaining slots (strict toggle excludes tier 3).
+    # remaining slots (strict toggle excludes tier 3). Pool is capped at
+    # max(top*4, 20): a busy VOD can have 100+ chat spikes, and every
+    # pooled candidate needs transcript coverage to be scored fairly.
     fused = fuse_spikes(
         windows, audio_windows,
         min_volume_multiplier=settings.get("volume_sensitivity", 1.5),
         require_correspondence=bool(settings.get("require_both_signals")),
-        max_clips=settings["top"],
+        max_clips=max(settings["top"] * 4, 20),
     )
     _finish_with_windows(job, video_path, [f.window for f in fused], "chat",
                          _chat_timeline(messages, duration),
-                         audio_timeline=audio_timeline, fused=fused)
+                         audio_timeline=audio_timeline, fused=fused,
+                         duration=duration,
+                         allow_transcript=not settings.get("require_both_signals"))
 
 
 def _detect_from_audio(job: Dict[str, Any], video_path: Path, duration: float,
@@ -554,15 +618,15 @@ def _detect_from_audio(job: Dict[str, Any], video_path: Path, duration: float,
         video_path=video_path,
         before_seconds=settings["before"],
         after_seconds=settings["after"],
-        top_n=settings["top"],
+        top_n=max(settings["top"] * 4, 20),
         video_duration=duration,
     )
     fused = fuse_spikes([], windows,
                         min_volume_multiplier=settings.get("volume_sensitivity", 1.5),
-                        max_clips=settings["top"])
+                        max_clips=max(settings["top"] * 4, 20))
     _finish_with_windows(job, video_path, [f.window for f in fused], "audio",
                          _audio_timeline(windows), audio_timeline=audio_timeline,
-                         fused=fused)
+                         fused=fused, duration=duration)
 
 
 def friendly_download_error(exc: Exception, info: Optional[PlatformInfo]) -> str:
@@ -640,11 +704,10 @@ def run_url_pipeline(job: Dict[str, Any], url: str, info: PlatformInfo) -> None:
     elif chat_path is not None:
         _detect_from_audio(job, Path(video_path), duration,
                            "A chat replay file was downloaded but it was empty.")
-    elif info.chat_support == "twitch_optional" and not shutil.which("chat_downloader"):
+    elif info.chat_support == "twitch_optional":
         _detect_from_audio(
             job, Path(video_path), duration,
-            "Twitch chat replay needs the optional chat_downloader tool, which "
-            "isn't installed, so no chat was available.",
+            "Twitch chat replay could not be retrieved for this VOD.",
         )
     elif info.chat_support == "youtube_replay":
         _detect_from_audio(job, Path(video_path), duration,
@@ -691,8 +754,9 @@ def health() -> Dict[str, Any]:
         "ok": True,
         "ffmpeg": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
         "yt_dlp": bool(shutil.which("yt-dlp") or importlib.util.find_spec("yt_dlp")),
-        # fetch_stream only uses the chat_downloader binary, so report that.
-        "chat_downloader": bool(shutil.which("chat_downloader")),
+        # Twitch chat is built in (GraphQL); key kept for the frontend.
+        "chat_downloader": True,
+        "twitch_chat": True,
     }
 
 

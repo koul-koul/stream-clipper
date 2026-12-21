@@ -178,9 +178,10 @@ class BuildAssTests(unittest.TestCase):
         bold = build_ass([cue], style="bold")
         minimal = build_ass([cue], style="minimal")
         self.assertNotEqual(bold, minimal)
-        # Bold is larger (68px @1080) than minimal (48px), both bottom-center (align 2).
-        self.assertIn("Arial,68,", bold)
-        self.assertIn("Arial,48,", minimal)
+        # Bold is larger (76px @1080, sized up in v2) than minimal (52px),
+        # both bottom-center (align 2).
+        self.assertIn("Arial,76,", bold)
+        self.assertIn("Arial,52,", minimal)
         with self.assertRaises(ValueError):
             build_ass([cue], style="fancy")
 
@@ -194,6 +195,76 @@ class BuildAssTests(unittest.TestCase):
         ass = build_ass([])
         self.assertIn("[Events]", ass)
         self.assertNotIn("Dialogue:", ass)
+
+    @staticmethod
+    def _style_fields(ass, name):
+        line = next(ln for ln in ass.splitlines()
+                    if ln.startswith(f"Style: {name},"))
+        return line.split(",")
+
+    @staticmethod
+    def _dialogues(ass):
+        return [ln for ln in ass.splitlines() if ln.startswith("Dialogue:")]
+
+    def test_caption_style_size_and_safe_zone_margins(self):
+        # v2 retention sizing: larger type, side margins inside the safe zone
+        # (clear of Instagram's action rail), bottom margin above its UI.
+        for style, min_size, min_margin_v in (("bold", 72, 340),
+                                              ("minimal", 50, 320)):
+            fields = self._style_fields(
+                build_ass([Cue(0.0, 2.0, "hi")], style=style), "Caption")
+            self.assertGreaterEqual(int(fields[2]), min_size)       # fontsize
+            self.assertEqual(fields[18], "2")                       # bottom-center
+            self.assertGreaterEqual(int(fields[19]), 72)            # MarginL
+            self.assertGreaterEqual(int(fields[20]), 72)            # MarginR
+            self.assertGreaterEqual(int(fields[21]), min_margin_v)  # MarginV
+
+    def test_long_word_timed_cue_splits_into_short_phrases(self):
+        words = [(i * 0.5, i * 0.5 + 0.5, f"w{i}") for i in range(12)]
+        cue = Cue(0.0, 6.0, " ".join(w[2] for w in words), words=words)
+        dialogues = self._dialogues(build_ass([cue]))
+        self.assertEqual(len(dialogues), 3)  # 5 + 5 + 2 words, never a wall
+        for line in dialogues:
+            text = line.rsplit(",,", 1)[-1]
+            plain = text.replace("{\\k50}", " ").split()
+            self.assertLessEqual(len(plain), 5)
+            self.assertIn("\\k", text)  # karaoke kept in every phrase
+        # Phrase timing follows the words: 0-2.5, 2.5-5, 5-6.
+        self.assertIn("Dialogue: 0,0:00:00.00,0:00:02.50,Caption,", dialogues[0])
+        self.assertIn("Dialogue: 0,0:00:02.50,0:00:05.00,Caption,", dialogues[1])
+        self.assertIn("Dialogue: 0,0:00:05.00,0:00:06.00,Caption,", dialogues[2])
+        self.assertIn("{\\k50}w10 {\\k50}w11", dialogues[2])
+
+    def test_long_cue_without_word_timings_unchanged(self):
+        cue = Cue(0.0, 4.0, "one two three four five six seven eight")
+        dialogues = self._dialogues(build_ass([cue]))
+        self.assertEqual(len(dialogues), 1)
+        self.assertIn("one two three four five six seven eight", dialogues[0])
+
+    def test_long_cue_splits_as_plain_phrases_when_highlight_off(self):
+        words = [(float(i), float(i) + 1.0, f"w{i}") for i in range(7)]
+        cue = Cue(0.0, 7.0, " ".join(w[2] for w in words), words=words)
+        ass = build_ass([cue], highlight_words=False)
+        self.assertNotIn("\\k", ass)
+        self.assertEqual(len(self._dialogues(ass)), 2)  # 5 + 2
+
+    def test_overlapping_duplicate_cues_render_once(self):
+        # YouTube rolling auto-captions: same line, overlapping cues.
+        cues = [
+            Cue(0.0, 2.0, "hello world"),
+            Cue(1.0, 3.0, "hello  world"),      # duplicate, overlaps
+            Cue(5.0, 6.0, "hello world"),       # repeat later: kept
+            Cue(0.5, 1.5, "other speaker"),     # different text: kept
+        ]
+        ass = build_ass(cues)
+        dialogues = self._dialogues(ass)
+        self.assertEqual(len(dialogues), 3)
+        # Rendered once, extended to cover the duplicate's span.
+        self.assertIn("Dialogue: 0,0:00:00.00,0:00:03.00,CaptionPhrase,",
+                      dialogues[0])
+        self.assertEqual(ass.count("hello world"), 2)  # merged + later repeat
+        # Input cues are not mutated by the merge.
+        self.assertEqual((cues[0].start, cues[0].end), (0.0, 2.0))
 
 
 class TranscribeTests(unittest.TestCase):

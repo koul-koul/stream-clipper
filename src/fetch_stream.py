@@ -5,8 +5,9 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .detect_spikes import ChatMessage, SpikeWindow
 from .platforms import CHAT_TWITCH_OPTIONAL, detect_platform
@@ -145,22 +146,133 @@ def download_stream_chat_and_captions(
     if chat_candidates:
         return video_path, chat_candidates[0], caption_path
 
-    # Optional Twitch chat fetch via chat-downloader if installed.
-    # Only for VODs (chat_support twitch_optional); clips have no chat replay.
+    # Twitch VOD chat replay: built-in GraphQL fetch first (no extra
+    # install), chat_downloader binary as fallback if present.
     if info.platform == "twitch" and info.chat_support == CHAT_TWITCH_OPTIONAL:
         chat_out = work_dir / f"{video_path.stem}.twitch_chat.json"
-        if shutil.which("chat_downloader"):
+        vod_id = twitch_vod_id(url)
+        if vod_id:
+            try:
+                messages = fetch_twitch_chat_messages(vod_id)
+            except Exception:
+                messages = []
+            if messages:
+                chat_out.write_text(json.dumps(
+                    [{"time": m.time, "user": m.user, "message": m.message}
+                     for m in messages]), encoding="utf-8")
+                return video_path, chat_out, caption_path
+        downloader = _find_chat_downloader()
+        if downloader:
             try:
                 subprocess.run(
-                    ["chat_downloader", "--output", str(chat_out), "--", url],
-                    check=True,
+                    [*downloader, "--output", str(chat_out),
+                     "--overwrite", "--quiet", "--", url],
+                    check=True, stdin=subprocess.DEVNULL,
                 )
-                if chat_out.exists():
+                if chat_out.exists() and chat_out.stat().st_size > 2:
                     return video_path, chat_out, caption_path
-            except subprocess.CalledProcessError:
+            except (subprocess.CalledProcessError, OSError):
                 pass
 
     return video_path, None, caption_path
+
+
+# ---------------------------------------------------------------------------
+# Twitch VOD chat replay (built in, no chat-downloader dependency)
+#
+# chat-downloader 0.2.8 breaks against current Twitch: its VideoMetadata
+# persisted-query hash is stale, so it dies before fetching any comments,
+# and its retry path crashes without a TTY. The comments query itself
+# still works, so we call Twitch's public GraphQL endpoint directly with
+# the public web client id and the VideoCommentsByOffsetOrCursor
+# persisted query, paginating by cursor. Stdlib only.
+# ---------------------------------------------------------------------------
+
+_TWITCH_GQL_URL = "https://gql.twitch.tv/gql"
+_TWITCH_CLIENT_ID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp"  # public web client id
+_TWITCH_COMMENTS_HASH = (
+    "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a")
+
+
+def twitch_vod_id(url: str) -> Optional[str]:
+    match = re.search(r"twitch\.tv/videos/(\d+)", url or "")
+    return match.group(1) if match else None
+
+
+def _twitch_gql_page(vod_id: str, cursor: Optional[str],
+                     opener=None) -> dict:
+    variables: Dict[str, Any] = {"videoID": str(vod_id)}
+    if cursor:
+        variables["cursor"] = cursor
+    else:
+        variables["contentOffsetSeconds"] = 0
+    payload = json.dumps([{
+        "operationName": "VideoCommentsByOffsetOrCursor",
+        "variables": variables,
+        "extensions": {"persistedQuery": {
+            "version": 1, "sha256Hash": _TWITCH_COMMENTS_HASH}},
+    }]).encode("utf-8")
+    request = urllib.request.Request(
+        _TWITCH_GQL_URL, data=payload, method="POST",
+        headers={"Client-ID": _TWITCH_CLIENT_ID,
+                 "Content-Type": "text/plain;charset=UTF-8"})
+    open_fn = opener or urllib.request.urlopen
+    with open_fn(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def fetch_twitch_chat_messages(vod_id: str, max_messages: int = 200_000,
+                               opener=None) -> List[ChatMessage]:
+    """All chat replay messages for a Twitch VOD, timestamped in seconds.
+
+    Raises RuntimeError with a plain message when Twitch returns an
+    error shape instead of comments (stale persisted hash, private VOD).
+    """
+    messages: List[ChatMessage] = []
+    cursor: Optional[str] = None
+    while len(messages) < max_messages:
+        data = _twitch_gql_page(vod_id, cursor, opener=opener)
+        try:
+            comments = data[0]["data"]["video"]["comments"]
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError(
+                "Twitch chat replay could not be retrieved for this VOD."
+            ) from None
+        if not comments:
+            break
+        edges = comments.get("edges") or []
+        if not edges:
+            break
+        for edge in edges:
+            cursor = edge.get("cursor") or cursor
+            node = edge.get("node") or {}
+            fragments = ((node.get("message") or {}).get("fragments") or [])
+            text = "".join(str(f.get("text", "")) for f in fragments
+                           if isinstance(f, dict)).strip()
+            if not text:
+                continue
+            commenter = node.get("commenter") or {}
+            messages.append(ChatMessage(
+                time=float(node.get("contentOffsetSeconds") or 0),
+                user=str(commenter.get("displayName")
+                         or commenter.get("login") or "viewer"),
+                message=text))
+            if len(messages) >= max_messages:
+                break
+        if not (comments.get("pageInfo") or {}).get("hasNextPage"):
+            break
+    messages.sort(key=lambda m: m.time)
+    return messages
+
+
+def _find_chat_downloader() -> Optional[List[str]]:
+    exe = shutil.which("chat_downloader")
+    if exe:
+        return [exe]
+    sibling = Path(sys.executable).with_name("chat_downloader")
+    if sibling.is_file():
+        return [str(sibling)]
+    return None
 
 
 def parse_youtube_live_chat(path: Path) -> List[ChatMessage]:

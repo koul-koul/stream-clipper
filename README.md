@@ -1,6 +1,6 @@
 # Stream Clipper — Chat-Spike Reel Cutter & Instagram Graph API Publisher
 
-Detects hype moments in timestamped stream chat logs, cuts **-10s to +10s** vertical **9:16** (`1080×1920`) Instagram Reels with FFmpeg, builds a review queue (`clips/queue.json`), and publishes approved clips through the **official Instagram Graph API** (never raw passwords).
+Detects hype moments in timestamped stream chat logs, retention-scores candidate moments, cuts variable-length (roughly 15-45s) vertical **9:16** (`1080×1920`) Instagram Reels with FFmpeg, builds a review queue (`clips/queue.json`), and publishes approved clips through the **official Instagram Graph API** (never raw passwords).
 
 > **Permissions note:** Only clip streams you own or have explicit creator permission to repost (e.g., official creator clipping programs).
 
@@ -11,7 +11,7 @@ Detects hype moments in timestamped stream chat logs, cuts **-10s to +10s** vert
    pip install -r requirements.txt
    python -m src.main url "https://www.youtube.com/watch?v=YOUR_VOD_ID"
    ```
-   *(For Twitch VOD chat replay, optionally install `pip install chat-downloader`.)*
+   *(Twitch VOD chat replay is fetched automatically; no extra install.)*
 
 2. Run the built-in end-to-end demo (uses Python stdlib + FFmpeg—no extra installs needed):
    ```powershell
@@ -42,8 +42,8 @@ python -m src.webapp
 ```
 
 Then open <http://127.0.0.1:8765> in your browser. Paste a YouTube, Twitch, or
-other-platform VOD link and it returns vertical clips ranked by signal
-priority:
+other-platform VOD link and it returns vertical clips ranked by retention score, with signal
+priority feeding that score:
 
 1. **Chat + volume spike together** (chat explodes while someone shouts)
 2. **Chat spike only**
@@ -57,6 +57,43 @@ expose it to your network. You still need **FFmpeg** (with `ffprobe`, ideally
 built with libass for subtitle burn-in) on your PATH.
 
 <!-- Screenshot: run the demo in the Web UI and add a screenshot here. -->
+
+### Retention-first selection (v2)
+
+Loud is not the same as watchable. The first live test cut the five
+loudest moments of a two-hour stream and they were mostly contextless
+shouting and production talk ("full cam", "full screen") — nothing to
+hold an Instagram viewer's attention. Selection now works differently:
+
+- **Candidate pool is wider than spikes**: chat spikes, volume peaks
+  (top 4x the clip cap) and transcript-proposed story moments all enter
+  the pool.
+- **Every candidate is retention-scored 0-100** from what is actually
+  said: semantic hook/interestingness (hook phrases, questions,
+  surprise/conflict, laughter, money/numbers, named entities), speech
+  density, story completeness (setup -> payoff, sentence boundaries),
+  plus chat and volume as smaller signals. Tier priority
+  (1 chat+volume > 2 chat > 3 volume) feeds the score, but the
+  **quality bar vetoes every tier**.
+- **Music-only / low-speech peaks are rejected** however loud they are,
+  as are repetition loops and production/meta talk.
+- **Hook-first editing**: clips start at the setup sentence before the
+  peak and end at the payoff/sentence end, roughly 15-45s, with leading
+  and trailing dead air trimmed. The first ~2 seconds show a truthful
+  on-screen hook quote from the transcript; captions are large,
+  word-by-word, and inside the Instagram safe zone.
+- **Explainability**: each clip shows its retention score, breakdown
+  (chat / volume / speech / hook / story) and why it was picked.
+  Rejected moments are listed with why they fell short and are not cut.
+  If nothing passes the bar (default 45/100, adjustable in settings or
+  `--retention-threshold`), the job says so honestly and cuts nothing
+  rather than outputting weak clips.
+- Scoring needs a transcript: platform captions when available, or
+  optional local Whisper transcribing only candidate windows (so a
+  multi-hour Twitch VOD is not transcribed end to end). With no transcript, clips are labelled
+  "retention not verified" and ranked by chat/volume only — never
+  presented as quality-checked.
+
 
 ### Subtitles and motion graphics
 
@@ -78,7 +115,7 @@ built with libass for subtitle burn-in) on your PATH.
 | Source | Video | Chat replay | Detection |
 |---|---|---|---|
 | YouTube stream VOD | ✅ via yt-dlp | ✅ when the VOD has live-chat replay | Chat + volume tiers, else volume |
-| Twitch VOD | ✅ via yt-dlp | ⚠️ only if you also `pip install chat-downloader` | Chat + volume tiers, else volume |
+| Twitch VOD | ✅ via yt-dlp | ✅ built-in GraphQL chat fetch | Chat + volume tiers, else volume |
 | Other sites yt-dlp supports (e.g. Kick, Vimeo, X, TikTok) | ⚠️ best-effort | ❌ | Volume peaks only, labelled as such |
 
 - **VODs/replays only** — a stream that is still live won't work; wait for the VOD.

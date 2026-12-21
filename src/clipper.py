@@ -126,6 +126,7 @@ def build_review_queue(
     source_title: str = "",
     streamer: str = "",
     platform: str = "",
+    retention_by_id: Dict[str, Dict[str, Any]] | None = None,
 ) -> Path:
     """Cut all detected spike windows into vertical Reels and write clips/queue.json.
 
@@ -141,6 +142,7 @@ def build_review_queue(
     for window in windows:
         out_file = output_dir / f"{window.id}.mp4"
         fused = (fused_by_id or {}).get(window.id, {})
+        retention = (retention_by_id or {}).get(window.id, {})
         duration = max(1.0, window.clip_end - window.clip_start)
         peak_offset = max(0.0, window.peak_time - window.clip_start)
         extra_filters: list = []
@@ -156,7 +158,8 @@ def build_review_queue(
             ass_docs.append(build_motion_ass(
                 peak_offset, duration,
                 spike_label=f"{window.multiplier}x {label.lower()}!",
-                intensity=motion, spike_score=window.multiplier))
+                intensity=motion, spike_score=window.multiplier,
+                hook_text=str(retention.get("hook_text") or "")))
             for frag in (punch_in_filter(peak_offset, duration, 1080, 1920, motion),
                          progress_bar_filter(duration, 1080, 1920, motion)):
                 if frag:
@@ -195,6 +198,9 @@ def build_review_queue(
             default_hashtags=default_hashtags,
         )
         caption = post["caption"]
+        hook_text = str(retention.get("hook_text") or "").strip()
+        if hook_text and hook_text not in post.get("hooks", []):
+            post = {**post, "hooks": [hook_text] + list(post.get("hooks", []))[:2]}
         queue.append(
             {
                 **window.to_dict(),
@@ -215,6 +221,14 @@ def build_review_queue(
                 "srt_filename": srt_name,
                 "vtt_filename": vtt_name,
                 "motion": motion,
+                "duration": round(duration, 2),
+                **{k: retention[k] for k in
+                   ("retention_score", "retention_breakdown", "retention_passed",
+                    "retention_threshold", "retention_reasons",
+                    "rejection_reasons", "hook_text", "transcript_excerpt",
+                    "word_count", "words_per_second", "unique_ratio",
+                    "retention_unverified", "window_refinement")
+                   if k in retention},
             }
         )
 

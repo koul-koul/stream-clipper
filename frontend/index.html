@@ -31,7 +31,7 @@
       <ul class="health" id="health" aria-label="Backend tool status">
         <li data-tool="ffmpeg"><span class="dot" aria-hidden="true"></span>ffmpeg</li>
         <li data-tool="yt_dlp"><span class="dot" aria-hidden="true"></span>yt-dlp</li>
-        <li data-tool="chat_downloader"><span class="dot" aria-hidden="true"></span>chat-downloader</li>
+        <li data-tool="chat_downloader"><span class="dot" aria-hidden="true"></span>Twitch chat</li>
       </ul>
     </div>
   </header>
@@ -143,7 +143,7 @@
                   <option value="whisper">Whisper (local transcription)</option>
                   <option value="off">Off</option>
                 </select>
-                <p class="hint">Burned into each clip with word highlighting. Whisper needs the optional faster-whisper install and downloads a model on first use.</p>
+                <p class="hint">Burned into each clip with word highlighting. Without platform captions (e.g. Twitch), Auto transcribes candidate moments with optional faster-whisper if installed.</p>
               </div>
               <div class="field">
                 <label for="set-caption-style">Subtitle style</label>
@@ -174,6 +174,11 @@
                 </select>
               </div>
               <div class="field">
+                <label for="set-retention-threshold">Retention bar (0–100)</label>
+                <input id="set-retention-threshold" type="number" min="0" max="100" step="1" value="45">
+                <p class="hint">Moments scoring below this are rejected, however loud they are. Lower it only if you want the best available anyway.</p>
+              </div>
+              <div class="field">
                 <label for="set-max-height">Maximum height</label>
                 <select id="set-max-height">
                   <option value="360">360p</option>
@@ -195,7 +200,7 @@
     <!-- How it works -->
     <ol class="how" aria-label="How it works">
       <li><span class="how-num">1</span><div><strong>Paste a link</strong><span>YouTube, Twitch, or any VOD yt-dlp can read.</span></div></li>
-      <li><span class="how-num">2</span><div><strong>We find the spikes</strong><span>Chat bursts and loud moments, ranked tier 1 → 3.</span></div></li>
+      <li><span class="how-num">2</span><div><strong>We find moments worth watching</strong><span>Chat, volume, speech, hook and story scored for retention; weak moments are rejected with reasons.</span></div></li>
       <li><span class="how-num">3</span><div><strong>Review your Reels</strong><span>9:16 clips with captions and motion, ready to download.</span></div></li>
     </ol>
 
@@ -233,16 +238,18 @@
         <span class="demo-tag" id="results-demo-tag" hidden>Synthetic demo</span>
       </div>
       <p class="source-banner" id="source-banner" aria-live="polite"></p>
+      <p class="quality-note" id="quality-note" hidden></p>
 
       <div class="empty-state card" id="empty-state" hidden>
         <span class="empty-art" aria-hidden="true">
           <svg viewBox="0 0 120 72" width="120" height="72" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 52 L28 52 L36 34 L46 62 L54 44 L62 52 L116 52" opacity=".45"/><circle cx="92" cy="24" r="11"/><line x1="100" y1="32" x2="110" y2="42"/></svg>
         </span>
-        <h3>No spikes found</h3>
-        <p>
+        <h3 id="empty-heading">No spikes found</h3>
+        <p id="empty-text">
           Nothing crossed the current threshold. Try lowering the spike multiplier or the
           minimum messages in clip settings, then run it again.
         </p>
+        <p class="empty-guidance" id="empty-guidance" hidden></p>
         <button type="button" class="btn btn-ghost btn-small" id="empty-settings-btn">Open clip settings</button>
       </div>
 
@@ -265,6 +272,18 @@
       </section>
 
       <div class="clip-grid" id="clip-grid"></div>
+
+      <section class="card rejected-card" id="rejected-card" aria-labelledby="rejected-heading" hidden>
+        <div class="rejected-head">
+          <h3 id="rejected-heading">Rejected moments</h3>
+          <p class="rejected-count" id="rejected-count"></p>
+        </div>
+        <p class="rejected-note">
+          These candidates were found but not cut — they did not clear the retention bar,
+          so there is no video for them.
+        </p>
+        <ul class="rejected-list" id="rejected-list"></ul>
+      </section>
     </section>
   </main>
 

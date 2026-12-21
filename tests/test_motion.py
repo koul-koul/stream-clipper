@@ -81,6 +81,64 @@ class BuildMotionAssTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_motion_ass(5.0, 10.0, "hype", intensity="extreme")
 
+    def test_hook_text_quote_replaces_spike_label_for_2_2_seconds(self):
+        ass = build_motion_ass(
+            peak_offset_seconds=10.0, duration=20.0,
+            spike_label="3.2x chat spike!", spike_score=3.2,
+            hook_text="Wait, he actually said that out loud?!")
+        # Exact quote, case preserved, on the card for ~2.2 s...
+        self.assertIn("Dialogue: 1,0:00:00.00,0:00:02.20,MotionHookQuote,", ass)
+        self.assertIn("Wait, he actually said that out loud?!", ass)
+        # ...and the spike label does not replace/share the card.
+        self.assertNotIn("3.2X CHAT SPIKE!", ass)
+        self.assertNotIn(",MotionHook,", ass)
+        # Spike badge at the peak is unchanged.
+        self.assertIn("Dialogue: 1,0:00:09.75,0:00:11.75,MotionBadge,", ass)
+        self.assertIn("3.2x SPIKE", ass)
+
+    def test_hook_text_style_is_dark_minimal_top_safe_zone(self):
+        ass = build_motion_ass(10.0, 20.0, "hype", intensity="bold",
+                               hook_text="a short honest quote from the stream")
+        line = next(ln for ln in ass.splitlines()
+                    if ln.startswith("Style: MotionHookQuote,"))
+        fields = line.split(",")
+        self.assertTrue(40 <= int(fields[2]) <= 56)   # readable, not loud
+        self.assertEqual(fields[3], "&H00FFFFFF")     # white text, no accent
+        self.assertEqual(fields[15], "3")             # opaque-box border style
+        self.assertEqual(fields[18], "8")             # top-center
+        self.assertGreaterEqual(int(fields[21]), 120)  # below top platform UI
+        # Even bold intensity keeps the quote card at 2.2 s.
+        self.assertIn("0:00:02.20,MotionHookQuote", ass)
+
+    def test_long_hook_text_wraps_to_two_lines_and_truncates_safely(self):
+        hook = ("this is a very long quote that keeps going and going "
+                "well past what any viewer could read in two seconds flat")
+        ass = build_motion_ass(10.0, 20.0, "hype", hook_text=hook)
+        dialogue = next(ln for ln in ass.splitlines()
+                        if ",MotionHookQuote," in ln)
+        text = dialogue.rsplit("}", 1)[-1]
+        lines = text.split("\\N")
+        self.assertLessEqual(len(lines), 2)
+        for line in lines:
+            self.assertLessEqual(len(line), 42)
+        self.assertIn("…", text)               # truncation is visible
+        self.assertNotIn("two seconds flat", text)
+
+    def test_hook_text_clamped_to_short_duration_and_escaped(self):
+        ass = build_motion_ass(0.5, 1.0, "hype",
+                               hook_text="GG {no way} \\o/")
+        self.assertIn("Dialogue: 1,0:00:00.00,0:00:01.00,MotionHookQuote,", ass)
+        self.assertIn("GG \\{no way\\} \\\\o/", ass)  # escaped, case kept
+
+    def test_empty_hook_text_is_back_compatible(self):
+        for hook_text in ("", "   "):
+            ass = build_motion_ass(10.0, 20.0, "3.2x chat spike!",
+                                   spike_score=3.2, hook_text=hook_text)
+            self.assertNotIn("MotionHookQuote", ass)
+            self.assertIn(
+                "Dialogue: 1,0:00:00.00,0:00:01.50,MotionHook,", ass)
+            self.assertIn("3.2X CHAT SPIKE!", ass)
+
 
 class FilterTests(unittest.TestCase):
     def test_progress_bar_filter(self):

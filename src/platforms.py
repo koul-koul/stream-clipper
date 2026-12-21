@@ -5,8 +5,8 @@ Pure stdlib and side-effect free, so it is trivially unit-testable.
 Honest-coverage rules encoded here:
 - YouTube VODs / completed livestreams: chat replay may be available via
   yt-dlp's ``live_chat`` subtitles -> ``chat_support="youtube_replay"``.
-- Twitch VODs: chat replay only if the optional ``chat_downloader`` tool is
-  installed -> ``chat_support="twitch_optional"``.
+- Twitch VODs: chat replay via the built-in GraphQL fetcher in
+  fetch_stream.py -> ``chat_support="twitch_optional"`` (kept name).
 - Everything else (including Twitch clips, which carry no chat replay):
   no chat replay -> ``chat_support="none_audio_fallback"``. Clips from those
   sources must be labelled audio-based, never chat-based.
@@ -180,9 +180,9 @@ def detect_platform(url: Any) -> PlatformInfo:
         if len(segs) >= 2 and segs[0] == "videos" and segs[1].isdigit():
             return PlatformInfo(
                 "twitch", "Twitch VOD", CHAT_TWITCH_OPTIONAL, host=host,
-                note=("Twitch chat replay is used only if the optional chat_downloader tool is "
-                      "installed; otherwise clips fall back to audio-energy peaks and are "
-                      "labelled audio-based."),
+                note=("Twitch chat replay is fetched automatically for VODs; if it "
+                      "cannot be retrieved, clips fall back to audio-energy peaks and "
+                      "are labelled audio-based."),
             )
         if len(segs) >= 3 and segs[1] == "clip":
             return PlatformInfo(

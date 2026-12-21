@@ -8,6 +8,10 @@ each optional, nothing that fights the captions in the bottom third:
    top of the frame for the first ~1.5 s, fading/scaling in with an ease-out
    pop (timing inspired by GSAP/transition-style easing, implemented directly
    in ASS override tags — no external assets, fonts or proprietary code).
+   When ``hook_text`` is given (a truthful quote from the transcript, supplied
+   by the coordinator), that exact text — case preserved, wrapped to at most
+   two short lines, white on a subtle dark box — replaces the spike label on
+   the card for ~2.2 s instead; the spike badge at the peak is unchanged.
 2. **Spike badge** (ASS): a small boxed label in the top-right that pops in at
    the peak moment, so viewers feel where the hype lands.
 3. **Progress bar** (FFmpeg ``drawbox``): a thin bar along the bottom edge that
@@ -41,6 +45,7 @@ mapped to Liberation Sans by fontconfig on Linux) and is configurable.
 from __future__ import annotations
 
 import re
+import textwrap
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -121,6 +126,34 @@ _LOOK = {
 }
 
 
+# Retention hook card (hook_text): long enough to read a short quote, short
+# enough not to sit over the opening action. Wrapped to <=2 lines so it stays
+# a card, not a paragraph, in the top safe zone.
+_HOOK_TEXT_SECONDS = 2.2
+_HOOK_TEXT_MAX_LINES = 2
+_HOOK_TEXT_MAX_CHARS_PER_LINE = 42
+
+
+def _wrap_hook_text(hook_text: str) -> List[str]:
+    """Wrap a hook quote to at most 2 lines of ~42 chars, case preserved.
+
+    Whitespace (including newlines) is collapsed; text that cannot fit is
+    truncated with an ellipsis rather than overflowing the safe zone or
+    shrinking to an unreadable size. The words themselves are never altered.
+    """
+    collapsed = " ".join(str(hook_text).split())
+    if not collapsed:
+        return []
+    return textwrap.wrap(
+        collapsed,
+        width=_HOOK_TEXT_MAX_CHARS_PER_LINE,
+        max_lines=_HOOK_TEXT_MAX_LINES,
+        placeholder="…",
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+
+
 def build_motion_ass(
     peak_offset_seconds: float,
     duration: float,
@@ -131,6 +164,8 @@ def build_motion_ass(
     font_name: str = DEFAULT_FONT,
     spike_score: Optional[float] = None,
     settings: Optional[MotionSettings] = None,
+    *,
+    hook_text: str = "",
 ) -> str:
     """Build an ASS overlay document: hook card at the start, badge at the peak.
 
@@ -140,6 +175,15 @@ def build_motion_ass(
     ``"Audio peak"`` — keep it short; it is upper-cased for the hook card.
     ``spike_score`` (e.g. the window multiplier) makes the badge read
     ``"3.2x SPIKE"``; without it the badge reads ``"SPIKE"``.
+
+    ``hook_text`` (keyword-only, default ``""``): when non-empty, the opening
+    hook card shows this exact text instead of ``spike_label`` — intended for
+    a truthful quote from the transcript, so case is preserved and nothing is
+    added or reworded. It renders white on a subtle dark box in the top safe
+    zone for ~2.2 s (clamped to ``duration``), wrapped to at most 2 lines of
+    ~42 characters (longer text is ellipsis-truncated). The spike badge at
+    the peak is unaffected. Empty/whitespace ``hook_text`` keeps the original
+    spike-label hook card exactly as before.
 
     The hook sits top-center below the platform's top UI zone and never enters
     the bottom third where captions live; the badge sits top-right, lower than
@@ -162,6 +206,7 @@ def build_motion_ass(
         raise ValueError("width and height must be positive")
 
     look = _LOOK[active or "subtle"]
+    hook_lines = _wrap_hook_text(hook_text or "")
     hook_font = max(14, round(width * look["hook_font_ratio"]))
     badge_font = max(12, round(width * look["badge_font_ratio"]))
     outline = max(1.0, width * look["outline_ratio"])
@@ -169,6 +214,15 @@ def build_motion_ass(
     hook_margin_v = max(24, round(height * 0.073))       # ~140px @1920, below top UI
     badge_margin_v = max(24, round(height * 0.167))      # ~320px @1920, clear of hook
     badge_padding = max(4.0, width * 0.011)              # box padding via Outline
+    # Quote hook: capped below the bold spike-label size (a sentence at 70px
+    # is clutter), then shrunk just enough that the longest wrapped line fits
+    # between the side margins. ~0.52em average glyph width for a bold sans.
+    quote_font = max(14, round(width * 0.052))           # ~56px @1080 cap
+    if hook_lines:
+        longest = max(len(line) for line in hook_lines)
+        fits = (width - 2 * margin_side) / (0.52 * max(1, longest))
+        quote_font = max(14, min(quote_font, int(fits)))
+    quote_padding = max(4.0, width * 0.013)              # ~14px @1080 box padding
 
     def style_line(name, font_size, primary, border_style, outline_w,
                    outline_colour, alignment, margin_v, bold=-1):
@@ -200,6 +254,14 @@ def build_motion_ass(
                    "&H00000000", 8, hook_margin_v),
         style_line("MotionBadge", badge_font, look["badge_colour"], 3,
                    badge_padding, look["badge_box"], 9, badge_margin_v),
+        # Quote hook (only when hook_text is given, so the empty-hook document
+        # is byte-for-byte the old one): white text on a subtle dark box
+        # (BorderStyle 3, Outline = padding, OutlineColour = box colour),
+        # top-center in the same safe zone as the spike-label hook. No accent
+        # colour — dark/minimal, the quote itself is the hook.
+        *([style_line("MotionHookQuote", quote_font, "&H00FFFFFF", 3,
+                      quote_padding, "&H60000000", 8, hook_margin_v)]
+          if hook_lines else []),
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
@@ -213,7 +275,6 @@ def build_motion_ass(
     label = (spike_label or "").strip() or "Hype moment"
 
     if show_hook:
-        hook_end = min(look["hook_seconds"], duration)
         # Ease-out pop: start slightly small, settle to 100% over 280 ms.
         # \t(0,280,0.45,...) — accel < 1 front-loads the motion (ease-out).
         pop = (
@@ -221,10 +282,21 @@ def build_motion_ass(
             f"\\fscx{look['hook_from_scale']}\\fscy{look['hook_from_scale']}"
             f"\\t(0,280,0.45,\\fscx100\\fscy100)}}"
         )
-        lines.append(
-            f"Dialogue: 1,{_ass_time(0)},{_ass_time(hook_end)},MotionHook,,0,0,0,,"
-            f"{pop}{escape_ass_text(label.upper())}"
-        )
+        if hook_lines:
+            # Quote card: ~2.2 s to actually read it, exact text/case given
+            # (escape_ass_text turns the line join into the ASS \N break).
+            hook_end = min(_HOOK_TEXT_SECONDS, duration)
+            lines.append(
+                f"Dialogue: 1,{_ass_time(0)},{_ass_time(hook_end)},"
+                f"MotionHookQuote,,0,0,0,,"
+                f"{pop}{escape_ass_text(chr(10).join(hook_lines))}"  # \n -> \N
+            )
+        else:
+            hook_end = min(look["hook_seconds"], duration)
+            lines.append(
+                f"Dialogue: 1,{_ass_time(0)},{_ass_time(hook_end)},MotionHook,,0,0,0,,"
+                f"{pop}{escape_ass_text(label.upper())}"
+            )
 
     if show_badge:
         peak = min(max(0.0, peak_offset_seconds), duration)

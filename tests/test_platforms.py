@@ -173,27 +173,25 @@ class TestDownloaderArgv(unittest.TestCase):
                 video2, chat2 = fetch_stream.download_stream_and_chat(url, work)
             self.assertEqual((video2.name, chat2.name), ("vid123.mp4", "vid123.live_chat.json"))
 
-    def test_chat_downloader_argv_separator(self):
+    def test_twitch_chat_built_in_fetch(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            calls = []
 
             def fake_run(cmd, **kwargs):
-                calls.append(cmd)
-                if cmd[0] == "chat_downloader":
-                    Path(cmd[cmd.index("--output") + 1]).write_text("[]")
-                else:
-                    base = Path(cmd[cmd.index("--output") + 1]).parent
-                    (base / "vod9.mp4").write_bytes(b"fake")
+                base = Path(cmd[cmd.index("--output") + 1]).parent
+                (base / "vod9.mp4").write_bytes(b"fake")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+            from src.detect_spikes import ChatMessage
             url = "https://www.twitch.tv/videos/999"
             with mock.patch.object(fetch_stream.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(fetch_stream.shutil, "which", return_value="/usr/bin/chat_downloader"):
+                    mock.patch.object(
+                        fetch_stream, "fetch_twitch_chat_messages",
+                        return_value=[ChatMessage(12.0, "alice", "NO WAY")]) as fetch:
                 _video, chat, captions = fetch_stream.download_stream_chat_and_captions(url, work)
-            chat_cmd = [c for c in calls if c[0] == "chat_downloader"][0]
-            self.assertEqual(chat_cmd[-2:], ["--", url])
+            fetch.assert_called_once_with("999")
             self.assertEqual(chat.name, "vod9.twitch_chat.json")
+            self.assertIn("NO WAY", chat.read_text())
             self.assertIsNone(captions)
 
 

@@ -349,27 +349,34 @@ def _ass_time(seconds: float) -> str:
 
 # ASS colours are &HAABBGGRR (alpha, blue, green, red).
 _STYLES = {
-    # Big, heavy outline: readable over busy gameplay, the usual short-form look.
+    # Big, heavy outline: readable over busy gameplay, the usual short-form
+    # look. Sized up for retention (v2): with phrase cues capped at ~5 words
+    # (see _phrase_cues) the larger type stays uncluttered, and the bottom
+    # margin keeps it clear of Instagram's caption/action UI zone.
     "bold": dict(
-        font_size_ratio=0.063,   # ~68px at 1080 wide
+        font_size_ratio=0.070,   # ~76px at 1080 wide (was 68px)
         bold=-1,
-        outline_ratio=0.0056,    # ~6px
-        shadow_ratio=0.0028,     # ~3px
+        outline_ratio=0.0065,    # ~7px
+        shadow_ratio=0.0037,     # ~4px
         base_colour="&H00FFFFFF",       # white (unsung / phrase)
         highlight_colour="&H0000D7FF",  # amber-yellow (sung word)
-        margin_v_ratio=0.177,    # bottom-third, above platform UI (~340px @1920)
+        margin_v_ratio=0.188,    # bottom-third, above platform UI (~361px @1920)
     ),
     # Smaller, lighter: calmer, lets the video breathe.
     "minimal": dict(
-        font_size_ratio=0.044,   # ~48px at 1080 wide
+        font_size_ratio=0.048,   # ~52px at 1080 wide (was 48px)
         bold=0,
-        outline_ratio=0.0028,    # ~3px
-        shadow_ratio=0.0014,     # ~1.5px
+        outline_ratio=0.0037,    # ~4px
+        shadow_ratio=0.0019,     # ~2px
         base_colour="&H00FFFFFF",
         highlight_colour="&H00E6D28C",  # soft cyan-blue
-        margin_v_ratio=0.156,    # ~300px @1920
+        margin_v_ratio=0.172,    # ~330px @1920, still above platform UI
     ),
 }
+
+# Retention packaging: never show a wall of text. Word-timed cues are split
+# into short phrase cues of at most this many words in build_ass.
+_MAX_WORDS_PER_PHRASE = 5
 
 
 def build_ass(
@@ -394,6 +401,14 @@ def build_ass(
     timings render as a plain phrase in the base colour. Burn with FFmpeg's
     ``subtitles=`` filter (requires libass); combine with motion graphics via
     ``motion.merge_ass`` or by chaining two ``subtitles=`` filters.
+
+    Retention packaging (v2): long word-timed cues are split into short phrase
+    cues of at most ~5 words, each timed from its own words, so the larger
+    type never becomes a wall of text; and identical cues that overlap in time
+    (YouTube rolling auto-captions repeat the same line across consecutive
+    cues) render once, extended to cover the overlap. Cues without word
+    timings are otherwise unchanged, and a repeated line at a different,
+    non-overlapping time still renders again.
     """
     if style not in _STYLES:
         raise ValueError(f"style must be one of {sorted(_STYLES)}, got {style!r}")
@@ -403,7 +418,9 @@ def build_ass(
     font_size = max(12, round(width * cfg["font_size_ratio"]))
     outline = max(1.0, width * cfg["outline_ratio"])
     shadow = max(0.0, width * cfg["shadow_ratio"])
-    margin_side = max(24, round(width * 0.056))       # ~60px @1080
+    # ~80px @1080: inside the side safe zone, clear of Instagram's right-hand
+    # action rail, so larger phrase captions never run under platform UI.
+    margin_side = max(24, round(width * 0.074))
     margin_v = max(24, round(height * cfg["margin_v_ratio"]))
 
     def style_line(name: str, primary: str, secondary: str) -> str:
@@ -438,21 +455,106 @@ def build_ass(
         "Effect, Text",
     ]
 
-    for cue in cues:
+    for cue in _dedupe_overlapping(cues):
         text = cue.text.strip()
         if not text or cue.end <= cue.start:
             continue
-        if highlight_words and cue.words:
-            rendered = _karaoke_text(cue)
-            style_name = "Caption"
-        else:
-            rendered = escape_ass_text(text)
-            style_name = "CaptionPhrase"
-        lines.append(
-            f"Dialogue: 0,{_ass_time(cue.start)},{_ass_time(cue.end)},"
-            f"{style_name},,0,0,0,,{rendered}"
-        )
+        for phrase in _phrase_cues(cue, highlight_words):
+            if highlight_words and phrase.words:
+                rendered = _karaoke_text(phrase)
+                style_name = "Caption"
+            else:
+                rendered = escape_ass_text(phrase.text.strip())
+                style_name = "CaptionPhrase"
+            lines.append(
+                f"Dialogue: 0,{_ass_time(phrase.start)},{_ass_time(phrase.end)},"
+                f"{style_name},,0,0,0,,{rendered}"
+            )
     return "\n".join(lines) + "\n"
+
+
+def _normalised_cue_text(text: str) -> str:
+    return " ".join(str(text).split()).casefold()
+
+
+def _dedupe_overlapping(cues: Sequence[Cue]) -> List[Cue]:
+    """Collapse identical cues that overlap in time into one cue.
+
+    YouTube rolling auto-captions emit the same line in consecutive,
+    overlapping cues, which burned in as duplicated/stacked lines. The first
+    occurrence wins (preferring a word-timed copy so karaoke survives), its
+    span is extended to cover the duplicates, and input cues are not mutated.
+    Identical text at non-overlapping times, and different text overlapping
+    (e.g. two speakers), are kept as-is.
+    """
+    kept: List[Cue] = []
+    for cue in cues:
+        if not cue.text.strip() or cue.end <= cue.start:
+            continue
+        normalised = _normalised_cue_text(cue.text)
+        duplicate_index = None
+        for index, existing in enumerate(kept):
+            if (_normalised_cue_text(existing.text) == normalised
+                    and cue.start < existing.end
+                    and cue.end > existing.start):
+                duplicate_index = index
+                break
+        if duplicate_index is None:
+            kept.append(Cue(cue.start, cue.end, cue.text, list(cue.words)))
+        else:
+            existing = kept[duplicate_index]
+            start = min(existing.start, cue.start)
+            end = max(existing.end, cue.end)
+            # Keep whichever copy carries word timings for karaoke.
+            words = existing.words or list(cue.words)
+            kept[duplicate_index] = Cue(start, end, existing.text, list(words))
+    return kept
+
+
+def _words_cover_text(cue: Cue) -> bool:
+    """True when the word timings account for (essentially) all cue text."""
+    def tokens(value: str) -> List[str]:
+        return re.findall(r"[^\W_]+", value.casefold(), flags=re.UNICODE)
+
+    return tokens(" ".join(w for _s, _e, w in cue.words)) == tokens(cue.text)
+
+
+def _phrase_cues(cue: Cue, highlight_words: bool) -> List[Cue]:
+    """Split a long word-timed cue into <=5-word phrase cues.
+
+    Each phrase starts at its first word (the first phrase keeps the cue
+    start, preserving any leading-silence karaoke span) and ends where the
+    next phrase's first word starts, or at the cue end for the last phrase —
+    so karaoke ``\\k`` spans stay correct within every phrase. Cues with
+    <=5 timed words, and cues without word timings, pass through unchanged.
+    With highlighting off, a cue is only split when its words cover the full
+    text, so no words are lost from the plain-phrase rendering.
+    """
+    words = sorted(
+        (w for w in cue.words if w[2].strip()), key=lambda w: w[0]
+    )
+    if len(words) <= _MAX_WORDS_PER_PHRASE:
+        return [cue]
+    if not highlight_words and not _words_cover_text(cue):
+        return [cue]
+    phrases: List[Cue] = []
+    for offset in range(0, len(words), _MAX_WORDS_PER_PHRASE):
+        chunk = words[offset:offset + _MAX_WORDS_PER_PHRASE]
+        start = cue.start if offset == 0 else chunk[0][0]
+        next_offset = offset + _MAX_WORDS_PER_PHRASE
+        if next_offset < len(words):
+            end = words[next_offset][0]
+        else:
+            end = cue.end
+        # Degenerate/duplicate timestamps must not produce an empty event.
+        end = max(end, chunk[-1][1], start + 0.01)
+        phrases.append(Cue(
+            start=start,
+            end=end,
+            text=" ".join(w.strip() for _s, _e, w in chunk),
+            words=list(chunk),
+        ))
+    return phrases
 
 
 def _karaoke_text(cue: Cue) -> str:
@@ -557,5 +659,83 @@ def transcribe_audio(
         raise CaptionsUnavailable(
             f"Transcription failed for {path} with model {model_size!r}: {exc}"
         ) from exc
+    cues.sort(key=lambda c: (c.start, c.end))
+    return cues
+
+
+def transcribe_windows(
+    audio_or_video_path: Union[str, Path],
+    windows: Sequence[Tuple[float, float]],
+    model_size: str = "tiny",
+    language: Optional[str] = None,
+    device: str = "cpu",
+    compute_type: str = "int8",
+) -> List[Cue]:
+    """Transcribe only candidate windows of a long VOD (model loaded once).
+
+    A 3-4 hour Twitch VOD has no platform captions and full transcription
+    is slow; retention scoring only needs speech around chat/volume
+    candidate moments. Each ``(start, end)`` window is extracted with
+    FFmpeg and transcribed, cues offset back into source-VOD time.
+    Overlapping windows are merged first. Raises CaptionsUnavailable
+    when faster-whisper or FFmpeg is missing.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    path = Path(audio_or_video_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"No such audio/video file: {path}")
+    merged: List[Tuple[float, float]] = []
+    for start, end in sorted((max(0.0, float(s)), float(e))
+                              for s, e in windows if float(e) > float(s)):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    if not merged:
+        return []
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise CaptionsUnavailable(
+            "ffmpeg is not on PATH, so candidate windows cannot be "
+            "extracted for transcription.")
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise CaptionsUnavailable(_INSTALL_NOTE) from exc
+    try:
+        model = WhisperModel(model_size, device=device,
+                             compute_type=compute_type)
+    except Exception as exc:
+        raise CaptionsUnavailable(
+            f"Whisper model {model_size!r} could not be loaded: {exc}"
+        ) from exc
+    cues: List[Cue] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for index, (start, end) in enumerate(merged):
+            segment_path = Path(tmp) / f"window-{index}.wav"
+            subprocess.run(
+                [ffmpeg, "-y", "-v", "error", "-ss", f"{start:.2f}",
+                 "-i", str(path), "-t", f"{end - start:.2f}",
+                 "-vn", "-ac", "1", "-ar", "16000", str(segment_path)],
+                check=True, capture_output=True, text=True)
+            segments, _info = model.transcribe(
+                str(segment_path), language=language,
+                word_timestamps=True, vad_filter=True)
+            for segment in segments:
+                text = (segment.text or "").strip()
+                if not text:
+                    continue
+                words = [
+                    (start + float(w.start), start + float(w.end),
+                     (w.word or "").strip())
+                    for w in (getattr(segment, "words", None) or [])
+                    if (w.word or "").strip()
+                ]
+                cues.append(Cue(
+                    start=start + float(segment.start),
+                    end=start + float(segment.end), text=text, words=words))
     cues.sort(key=lambda c: (c.start, c.end))
     return cues

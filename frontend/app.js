@@ -41,7 +41,11 @@ const els = {
   resultsCount: $("results-count"),
   resultsDemoTag: $("results-demo-tag"),
   sourceBanner: $("source-banner"),
+  qualityNote: $("quality-note"),
   emptyState: $("empty-state"),
+  emptyHeading: $("empty-heading"),
+  emptyText: $("empty-text"),
+  emptyGuidance: $("empty-guidance"),
   emptySettingsBtn: $("empty-settings-btn"),
   chartCard: $("chart-card"),
   chart: $("chart"),
@@ -49,6 +53,9 @@ const els = {
   chartTableBody: $("chart-table-body"),
   chartTableCountHead: $("chart-table-count-head"),
   clipGrid: $("clip-grid"),
+  rejectedCard: $("rejected-card"),
+  rejectedCount: $("rejected-count"),
+  rejectedList: $("rejected-list"),
 };
 
 const DEFAULT_PLATFORM_NOTE =
@@ -134,8 +141,8 @@ function platformNoteFor(data) {
       "If this video has no chat replay, audio peaks are used and labelled as audio.";
   }
   if (platform.includes("twitch")) {
-    return "Twitch: chat needs chat-downloader, otherwise audio peaks are used " +
-      "and labelled as audio.";
+    return "Twitch: chat replay is fetched automatically for VODs. If it cannot " +
+      "be retrieved, audio peaks are used and labelled as audio.";
   }
   if (support.includes("chat")) {
     return "Chat replay may be available for this platform; if not, audio peaks " +
@@ -227,6 +234,7 @@ function readSettings() {
     motion: $("set-motion").value,
     volume_sensitivity: num("set-volume-sensitivity", 1.5, 1, 10),
     require_both_signals: $("set-require-both").value === "true",
+    retention_threshold: num("set-retention-threshold", 45, 0, 100),
   };
 }
 
@@ -241,6 +249,7 @@ function updateSettingsSummary() {
     `Subtitles ${s.captions}${s.captions === "off" ? "" : ` (${s.caption_style})`}`,
     `Motion ${s.motion}`,
     s.require_both_signals ? "Volume must match chat" : "Volume fills slots",
+    `Retention bar ${s.retention_threshold}/100`,
   ];
   els.settingsSummary.replaceChildren(
     ...chips.map((text) => el("span", "sum-chip", text)));
@@ -413,18 +422,240 @@ function sourceBannerText(job) {
   };
 }
 
+/* ---------- retention explainability (v2, all fields optional) ---------- */
+
+const RETENTION_PARTS = [
+  ["chat", "Chat"],
+  ["volume", "Volume"],
+  ["speech", "Speech"],
+  ["semantic", "Hook / semantic"],
+  ["story", "Story"],
+];
+
+/* A 0–100 score, or null when the backend did not send a usable number. */
+function retentionScore(value) {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, Math.round(n))) : null;
+}
+
+function stringList(value, limit) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => typeof item === "string" && item.trim())
+    .map((item) => item.trim())
+    .slice(0, limit || value.length);
+}
+
+function breakdownRows(breakdown) {
+  if (!breakdown || typeof breakdown !== "object") return null;
+  const rows = RETENTION_PARTS
+    .map(([key, label]) => ({ label, score: retentionScore(breakdown[key]) }))
+    .filter((row) => row.score != null);
+  if (!rows.length) return null;
+  const list = el("ul", "retention-bars");
+  rows.forEach(({ label, score }) => {
+    const row = el("li", "retention-bar-row");
+    row.setAttribute("aria-label", `${label}: ${score} out of 100`);
+    const track = el("span", "retention-track");
+    track.setAttribute("aria-hidden", "true");
+    const fill = el("span", "retention-fill");
+    fill.style.width = `${score}%`;
+    track.appendChild(fill);
+    row.append(
+      el("span", "retention-bar-label", label),
+      el("span", "retention-bar-value", String(score)),
+      track);
+    list.appendChild(row);
+  });
+  return list;
+}
+
+/* Collapsible breakdown + transcript, shared by clips and rejected moments. */
+function retentionDetails(item) {
+  const bars = breakdownRows(item.retention_breakdown);
+  const excerpt = typeof item.transcript_excerpt === "string"
+    ? item.transcript_excerpt.trim() : "";
+  if (!bars && !excerpt) return null;
+  const details = el("details", "retention-details");
+  details.appendChild(el("summary", null, "Score breakdown"));
+  if (bars) details.appendChild(bars);
+  if (excerpt) {
+    const quote = el("p", "transcript-excerpt");
+    quote.append(
+      el("span", "transcript-label", "Transcript"),
+      document.createTextNode(excerpt));
+    details.appendChild(quote);
+  }
+  return details;
+}
+
+function reasonList(reasons, className) {
+  if (!reasons.length) return null;
+  const list = el("ul", className);
+  reasons.forEach((reason) => list.appendChild(el("li", null, reason)));
+  return list;
+}
+
+/* Compact retention block for a clip card. Renders nothing when the
+   backend sent no retention fields (older jobs / demo without scoring). */
+function renderRetention(item) {
+  const score = retentionScore(item.retention_score);
+  const reasons = stringList(item.retention_reasons, 3);
+  const hook = typeof item.hook_text === "string" ? item.hook_text.trim() : "";
+  const details = retentionDetails(item);
+  if (score == null && !reasons.length && !hook && !details) return null;
+
+  const box = el("section", "retention");
+  box.setAttribute("aria-label", score != null
+    ? `Retention score ${score} out of 100` : "Why this clip was picked");
+
+  if (score != null || typeof item.retention_passed === "boolean") {
+    const head = el("div", "retention-head");
+    head.appendChild(el("span", "retention-label", "Retention"));
+    if (score != null) {
+      head.appendChild(el("span", "retention-score", `${score}/100`));
+    }
+    if (typeof item.retention_passed === "boolean") {
+      const pill = el("span", "status-pill",
+        item.retention_passed ? "Passed the bar" : "Below the bar");
+      pill.dataset.tone = item.retention_passed ? "ok" : "warn";
+      head.appendChild(pill);
+    }
+    box.appendChild(head);
+  }
+
+  if (hook) {
+    const hookEl = el("p", "retention-hook");
+    hookEl.append(
+      el("span", "retention-hook-label", "Hook"),
+      document.createTextNode(hook));
+    box.appendChild(hookEl);
+  }
+
+  const picked = reasonList(reasons, "retention-reasons");
+  if (picked) box.appendChild(picked);
+  if (details) box.appendChild(details);
+  return box;
+}
+
+function renderEmptyState(qualityNote, rejectedCount, spikeCount) {
+  const retentionEmpty = Boolean(qualityNote) || rejectedCount > 0;
+  if (!retentionEmpty) {
+    els.emptyHeading.textContent = spikeCount ? "No clips to show" : "No spikes found";
+    els.emptyText.textContent = spikeCount
+      ? "Moments were detected, but no clips came back for this job. Try running it again."
+      : "Nothing crossed the current threshold. Try lowering the spike multiplier or the " +
+        "minimum messages in clip settings, then run it again.";
+    els.emptyGuidance.hidden = true;
+    els.emptyGuidance.textContent = "";
+    return;
+  }
+  /* Honest empty state: candidates existed, none was worth posting. */
+  els.emptyHeading.textContent = "No clips passed the retention bar";
+  els.emptyText.textContent = qualityNote ||
+    "Moments were found, but none looked strong enough to hold a viewer's attention, " +
+    "so nothing was cut rather than showing weak clips.";
+  els.emptyGuidance.hidden = false;
+  els.emptyGuidance.textContent =
+    "Try a VOD with chat replay, or a stretch where the streamer is talking on mic — " +
+    "quiet or music-only sections rarely retain viewers." +
+    (rejectedCount
+      ? " The rejected moments below show why each candidate fell short."
+      : "") +
+    " You can lower the retention bar in clip settings if you want the best available anyway.";
+}
+
+function renderRejected(rejected) {
+  if (!els.rejectedCard) return;
+  els.rejectedCard.hidden = !rejected.length;
+  if (!rejected.length) {
+    els.rejectedList.replaceChildren();
+    return;
+  }
+  els.rejectedCount.textContent =
+    `${rejected.length} moment${rejected.length === 1 ? "" : "s"} not cut`;
+
+  els.rejectedList.replaceChildren(...rejected.map((item) => {
+    const li = el("li", "rejected-item");
+
+    const head = el("div", "rejected-item-head");
+    const when = item.peak_time != null
+      ? `Peak ${fmtTime(item.peak_time)}` : "Candidate moment";
+    const window = item.clip_start != null && item.clip_end != null
+      ? ` · ${fmtTime(item.clip_start)}–${fmtTime(item.clip_end)}` : "";
+    head.appendChild(el("span", "rejected-time", when + window));
+
+    const tier = Number(item.tier) || null;
+    if (tier || item.priority_label) {
+      const label = tier
+        ? `Tier ${tier} · ${item.priority_label || TIER_DEFAULTS[tier] || ""}`.trim()
+        : String(item.priority_label);
+      head.appendChild(el("span",
+        `tier-chip${tier ? ` tier-${tier}` : ""}`, label));
+    }
+    const score = retentionScore(item.retention_score);
+    head.appendChild(el("span", "rejected-score",
+      score != null ? `Retention ${score}/100` : "Not scored"));
+    li.appendChild(head);
+
+    const hook = typeof item.hook_text === "string" ? item.hook_text.trim() : "";
+    if (hook) {
+      const hookEl = el("p", "retention-hook");
+      hookEl.append(
+        el("span", "retention-hook-label", "Hook"),
+        document.createTextNode(hook));
+      li.appendChild(hookEl);
+    }
+
+    const why = reasonList(
+      stringList(item.rejection_reasons).length
+        ? stringList(item.rejection_reasons)
+        : stringList(item.retention_reasons),
+      "rejection-reasons");
+    if (why) li.appendChild(why);
+
+    const excerpt = typeof item.transcript_excerpt === "string"
+      ? item.transcript_excerpt.trim() : "";
+    if (excerpt) {
+      const quote = el("p", "transcript-excerpt");
+      quote.append(
+        el("span", "transcript-label", "Transcript"),
+        document.createTextNode(excerpt));
+      li.appendChild(quote);
+    }
+
+    const bars = breakdownRows(item.retention_breakdown);
+    if (bars) {
+      const details = el("details", "retention-details");
+      details.append(el("summary", null, "Score breakdown"), bars);
+      li.appendChild(details);
+    }
+    return li;
+  }));
+}
+
 function renderResults(job) {
   const isDemo = Boolean(job.is_demo || job.type === "demo");
   const spikes = Array.isArray(job.spikes) ? job.spikes : [];
   const clips = Array.isArray(job.clips) ? job.clips : [];
   const timeline = Array.isArray(job.timeline) ? job.timeline : [];
+  const rejected = Array.isArray(job.rejected_candidates)
+    ? job.rejected_candidates.filter((c) => c && typeof c === "object") : [];
+  const qualityNote = typeof job.quality_note === "string"
+    ? job.quality_note.trim() : "";
 
   els.results.hidden = false;
   els.resultsDemoTag.hidden = !isDemo;
   if (els.resultsCount) {
-    els.resultsCount.textContent = clips.length
-      ? `${clips.length} clip${clips.length === 1 ? "" : "s"} · ranked chat + volume first, then chat, then volume`
+    const rejectedBit = rejected.length
+      ? ` · ${rejected.length} moment${rejected.length === 1 ? "" : "s"} rejected`
       : "";
+    els.resultsCount.textContent = clips.length
+      ? `${clips.length} clip${clips.length === 1 ? "" : "s"} · ranked chat + volume first, then chat, then volume${rejectedBit}`
+      : rejected.length
+        ? `0 clips passed the retention bar${rejectedBit}`
+        : "";
   }
 
   const banner = sourceBannerText(job);
@@ -433,8 +664,17 @@ function renderResults(job) {
     el("strong", null, banner.strong),
     document.createTextNode(banner.rest));
 
-  const nothingFound = spikes.length === 0 && clips.length === 0;
-  els.emptyState.hidden = !nothingFound;
+  /* Quality note sits above the clips when some passed; when none did it
+     becomes the empty state's main message instead (no duplication). */
+  if (els.qualityNote) {
+    els.qualityNote.hidden = !(qualityNote && clips.length);
+    els.qualityNote.textContent = qualityNote && clips.length ? qualityNote : "";
+  }
+
+  els.emptyState.hidden = clips.length > 0;
+  if (!clips.length) renderEmptyState(qualityNote, rejected.length, spikes.length);
+
+  renderRejected(rejected);
 
   if (timeline.length > 1) {
     els.chartCard.hidden = false;
@@ -829,6 +1069,9 @@ function renderClipCard(clip, index, job, spikes) {
   }
   if (clip.filename) addMeta("File", clip.filename, "meta-file");
   body.appendChild(meta);
+
+  const retention = renderRetention(clip);
+  if (retention) body.appendChild(retention);
 
   const samples = sampleMessagesFor(clip, spikes).slice(0, 4);
   if (samples.length && !isAudio) {

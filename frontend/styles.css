@@ -571,6 +571,101 @@ main { display: grid; gap: 2.2rem; padding: 2.4rem 0 1rem; }
 }
 .dry-run-result[data-tone="error"] { border-color: rgba(224, 101, 122, 0.45); color: var(--danger); }
 
+/* ---------- Retention explainability ---------- */
+
+.quality-note {
+  margin: 0; font-size: 0.93rem; color: var(--text-muted);
+  border-left: 2px solid var(--amber); padding: 0.2rem 0 0.2rem 1rem;
+  overflow-wrap: anywhere;
+}
+.empty-guidance { font-size: 0.9rem; }
+
+.retention {
+  display: grid; gap: 0.55rem; min-width: 0;
+  border-top: 1px solid var(--border); padding-top: 0.75rem;
+}
+.retention-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.retention-label {
+  font-size: 0.68rem; font-weight: 650; color: var(--text-faint);
+  text-transform: uppercase; letter-spacing: 0.08em;
+}
+.retention-score {
+  font-size: 1rem; font-weight: 750; letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.retention-hook { margin: 0; font-size: 0.88rem; font-weight: 600; overflow-wrap: anywhere; }
+.retention-hook-label, .transcript-label {
+  display: block; font-size: 0.65rem; font-weight: 650; color: var(--text-faint);
+  text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 0.15rem;
+}
+.retention-reasons, .rejection-reasons {
+  list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem;
+  font-size: 0.84rem; color: var(--text-muted);
+}
+.retention-reasons li, .rejection-reasons li {
+  border-left: 2px solid var(--border-strong);
+  padding: 0.1rem 0 0.1rem 0.65rem; overflow-wrap: anywhere;
+}
+.rejection-reasons li { border-left-color: rgba(201, 154, 74, 0.55); }
+
+.retention-details { min-width: 0; }
+.retention-details summary {
+  cursor: pointer; font-size: 0.82rem; font-weight: 600; color: var(--text-muted);
+  list-style: none; padding: 0.15rem 0;
+}
+.retention-details summary::-webkit-details-marker { display: none; }
+.retention-details summary::after {
+  content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 0.45rem;
+  border-right: 1.5px solid var(--text-faint); border-bottom: 1.5px solid var(--text-faint);
+  transform: rotate(-45deg); vertical-align: 2px;
+  transition: transform var(--motion-base) var(--ease-out);
+}
+.retention-details[open] summary::after { transform: rotate(45deg); }
+
+.retention-bars { list-style: none; margin: 0.55rem 0 0; padding: 0; display: grid; gap: 0.5rem; }
+.retention-bar-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 0.6rem; align-items: baseline; min-width: 0;
+}
+.retention-bar-label { font-size: 0.78rem; color: var(--text-muted); overflow-wrap: anywhere; }
+.retention-bar-value {
+  font-size: 0.78rem; font-weight: 650; font-variant-numeric: tabular-nums;
+}
+.retention-track {
+  grid-column: 1 / -1; height: 3px; margin-top: 0.22rem;
+  border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden;
+}
+.retention-fill { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
+
+.transcript-excerpt {
+  margin: 0.65rem 0 0; font-size: 0.84rem; color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+.rejected-item > .transcript-excerpt { margin-top: 0; }
+
+/* Rejected moments: plain rows, no video (nothing was cut) */
+.rejected-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 0.5rem 1rem; flex-wrap: wrap;
+}
+.rejected-head h3 { margin: 0; font-size: 1.05rem; font-weight: 700; letter-spacing: -0.02em; }
+.rejected-count { margin: 0; color: var(--text-muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+.rejected-note { margin: 0.45rem 0 0; color: var(--text-muted); font-size: 0.9rem; max-width: 62ch; }
+.rejected-list { list-style: none; margin: 0.6rem 0 0; padding: 0; }
+.rejected-item {
+  display: grid; gap: 0.55rem; min-width: 0;
+  padding: 1rem 0; border-top: 1px solid var(--border);
+}
+.rejected-item-head {
+  display: flex; align-items: center; gap: 0.45rem 0.6rem; flex-wrap: wrap; min-width: 0;
+}
+.rejected-time { font-weight: 700; font-size: 0.93rem; font-variant-numeric: tabular-nums; }
+.rejected-score {
+  margin-left: auto; font-size: 0.82rem; font-weight: 650; color: var(--text-muted);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.rejected-item .retention-fill { background: var(--amber); }
+
 .site-footer { padding: 1.8rem 0 2.8rem; color: var(--text-faint); font-size: 0.85rem; border-top: 1px solid var(--border); margin-top: 1rem; }
 .site-footer p { margin: 0; }
 .site-footer .credit { display: block; margin-top: 0.35rem; font-size: 0.76rem; }
