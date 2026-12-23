@@ -175,7 +175,7 @@ def main() -> None:
 
     demo_p = sub.add_parser("demo", help="Run an end-to-end synthetic demo using FFmpeg")
     demo_p.add_argument("--out", default="demo_output", help="Output folder")
-    demo_p.add_argument("--mode", choices=["blur", "crop"], default="blur")
+    demo_p.add_argument("--mode", choices=["split", "blur", "crop"], default="split")
 
     url_p = sub.add_parser(
         "url",
@@ -190,7 +190,7 @@ def main() -> None:
     url_p.add_argument("--min-msgs", type=int, default=5, help="Min messages in peak bucket")
     url_p.add_argument("--top", type=int, default=5, help="Max clips when using audio-energy fallback")
     url_p.add_argument("--max-height", type=int, default=720, help="Max source download height")
-    url_p.add_argument("--mode", choices=["blur", "crop"], default="blur")
+    url_p.add_argument("--mode", choices=["split", "blur", "crop"], default="split")
     url_p.add_argument("--retention-threshold", type=float,
                        default=DEFAULT_THRESHOLD,
                        help="Retention bar 0-100; moments below it are rejected")
@@ -203,7 +203,7 @@ def main() -> None:
     clip_p.add_argument("--after", type=float, default=10.0, help="Seconds after spike")
     clip_p.add_argument("--multiplier", type=float, default=2.8, help="Spike vs median threshold")
     clip_p.add_argument("--min-msgs", type=int, default=5, help="Min messages in peak bucket")
-    clip_p.add_argument("--mode", choices=["blur", "crop"], default="blur")
+    clip_p.add_argument("--mode", choices=["split", "blur", "crop"], default="split")
     clip_p.add_argument("--captions", default="",
                         help="Optional .srt/.vtt transcript for retention scoring")
     clip_p.add_argument("--top", type=int, default=5, help="Max clips to cut")

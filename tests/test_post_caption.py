@@ -29,12 +29,17 @@ class GenerateTests(unittest.TestCase):
             tier=1, signals=["chat", "volume"], multiplier=4.2,
             peak_time=754, source_title="Ranked grind with viewers",
             streamer="BenDaDonnn", platform="YouTube")
-        self.assertEqual(len(post["hooks"]), 3)
-        self.assertEqual(post["hooks"][0]["formula"], "quote")
-        self.assertTrue(post["caption"].startswith(post["hooks"][0]["text"]))
-        self.assertIn("chat spike + volume spike", post["caption"])
-        self.assertIn("12:34", post["caption"])
-        self.assertIn("Ranked grind with viewers", post["caption"])
+        self.assertGreaterEqual(len(post["hooks"]), 1)
+        # Format: hook line, blank line, long paragraph, hashtags.
+        # No stream title, peak time, or spike stats.
+        lines = post["caption"].split("\n")
+        self.assertEqual(lines[0], post["hooks"][0]["text"])
+        self.assertEqual(lines[1], "")
+        self.assertGreater(len(lines[2].split()), 20)
+        self.assertIn("BenDaDonnn", lines[2])
+        self.assertNotIn("chat spike", post["caption"])
+        self.assertNotIn("12:34", post["caption"])
+        self.assertNotIn("Ranked grind with viewers", post["caption"])
         self.assertIn("#BenDaDonnn", post["hashtags"])
         self.assertEqual(post["generated_from"], "transcript")
         scores = [h["score"] for h in post["hooks"]]
@@ -44,16 +49,16 @@ class GenerateTests(unittest.TestCase):
         post = generate_post_caption(
             tier=3, signals=["volume"], multiplier=2.1, peak_time=65)
         self.assertEqual(post["generated_from"], "signals")
-        self.assertIn("audio peak", post["caption"])
+        self.assertNotIn("audio peak", post["caption"])
         self.assertNotIn("chat spike", post["caption"])
-        self.assertGreaterEqual(len(post["hooks"]), 2)
+        self.assertGreaterEqual(len(post["hooks"]), 1)
 
     def test_chat_samples_used_when_no_transcript(self):
         post = generate_post_caption(
             sample_messages=["HE ACTUALLY DID IT", "clip it"],
             tier=2, signals=["chat"], multiplier=3.0, peak_time=30)
         self.assertEqual(post["generated_from"], "chat")
-        self.assertIn("chat spike", post["caption"])
+        self.assertNotIn("chat spike", post["caption"])
 
     def test_caption_hook_inside_visible_prefix(self):
         post = generate_post_caption(

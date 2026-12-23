@@ -366,6 +366,21 @@ _STYLES = {
         highlight_colour="&H0000D7FF",  # amber-yellow (sung word)
         margin_v_ratio=0.188,    # bottom-third, above platform UI (~361px @1920)
     ),
+    # Reference-reel style (2026-12-23): ONE uppercase word at a time,
+    # extra-bold white, thick black outline, centred at the split seam
+    # inside the facecam panel edge (bottom panel top in flipped layout:
+    # caption sits just above the brand bar at the seam, clear of the
+    # face. No highlight colour.
+    "reference": dict(
+        font_size_ratio=0.078,   # ~84px at 1080 wide (~56px @720 ref)
+        bold=-1,
+        outline_ratio=0.0083,    # ~9px heavy black outline
+        shadow_ratio=0.0028,
+        base_colour="&H00FFFFFF",
+        highlight_colour="&H00FFFFFF",
+        margin_v_ratio=0.545,  # bottom ~880/1920: just above brand bar
+        single_word=True,
+    ),
     # Smaller, lighter: calmer, lets the video breathe.
     "minimal": dict(
         font_size_ratio=0.048,   # ~52px at 1080 wide (was 48px)
@@ -493,6 +508,8 @@ def build_ass(
     # any supplied value is validated, invalid -> yellow fallback.
     highlight_ass = (cfg["highlight_colour"] if requested_colour is None
                      else highlight_colour_to_ass(requested_colour))
+    if cfg.get("single_word"):
+        highlight_ass = cfg["base_colour"]  # reference: plain white, no highlight
     font_size = max(12, round(width * cfg["font_size_ratio"]))
     outline = max(1.0, width * cfg["outline_ratio"])
     shadow = max(0.0, width * cfg["shadow_ratio"])
@@ -537,6 +554,14 @@ def build_ass(
         text = cue.text.strip()
         if not text or cue.end <= cue.start:
             continue
+        if cfg.get("single_word"):
+            for w_start, w_end, word in _single_word_events(cue):
+                rendered = ("{\\fscx88\\fscy88\\t(0,70,\\fscx100\\fscy100)}"
+                            + escape_ass_text(word.upper()))
+                lines.append(
+                    f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},"
+                    f"CaptionPhrase,,0,0,0,,{rendered}")
+            continue
         for phrase in _phrase_cues(cue, highlight_words):
             if highlight_words and phrase.words:
                 rendered = _karaoke_text(phrase)
@@ -549,6 +574,29 @@ def build_ass(
                 f"{style_name},,0,0,0,,{rendered}"
             )
     return "\n".join(lines) + "\n"
+
+
+def _single_word_events(cue: Cue):
+    """(start, end, word) per spoken word for the reference style.
+
+    Uses word timings when present (each word shows until the next
+    word starts, like the reference); otherwise splits the cue text
+    evenly across the cue span.
+    """
+    words = sorted((w for w in cue.words if w[2].strip()), key=lambda w: w[0])
+    if words:
+        events = []
+        for i, (w_start, w_end, word) in enumerate(words):
+            end = words[i + 1][0] if i + 1 < len(words) else cue.end
+            events.append((w_start, max(end, w_start + 0.05), word.strip()))
+        return events
+    tokens = cue.text.split()
+    if not tokens:
+        return []
+    step = max(0.05, (cue.end - cue.start) / len(tokens))
+    return [(cue.start + i * step,
+             cue.start + (i + 1) * step if i + 1 < len(tokens) else cue.end,
+             tok) for i, tok in enumerate(tokens)]
 
 
 def _normalised_cue_text(text: str) -> str:

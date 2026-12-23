@@ -6,14 +6,17 @@ Paste a Twitch or YouTube VOD link. Stream Clipper reads the chat replay,
 listens for volume spikes, transcribes the promising moments, and
 retention-scores every candidate on what is actually said — then cuts
 vertical 9:16 clips with topic-aware boundaries (never mid-sentence,
-never trailing off-topic) and word-by-word yellow karaoke captions.
+never trailing off-topic) in the reference split-screen style:
+gameplay on the top half, streamer's face on the bottom half, black
+platform brand bar between them, and one big uppercase word at a
+time for captions.
 
 - **Signal priority:** 1) chat + volume spike together, 2) chat spike
   only, 3) volume spike only — with a retention quality bar that can
   veto every tier, so loud-but-empty moments never become clips.
 - **Proven live:** clips produced by this pipeline are published on
   Instagram at [@streamclips183](https://www.instagram.com/streamclips183).
-- **164 automated tests**, dark/minimal local web UI, no build step.
+- **180 automated tests**, dark/minimal local web UI, no build step.
 
 > Only clip streams you own or have explicit creator permission to
 > repost (e.g. official creator clipping programs).
@@ -27,7 +30,8 @@ VOD link (Twitch / YouTube / yt-dlp sites)
   -> transcription of candidate windows only (platform captions or local Whisper)
   -> retention scoring 0-100 (hook, speech, story, chat, volume) + quality bar
   -> topic-context window refinement (setup -> payoff, off-topic trimmed)
-  -> FFmpeg cut to 1080x1920, karaoke captions + motion graphics burned in
+  -> FFmpeg cut to 1080x1920 split-screen (gameplay / brand bar / facecam),
+     single-word captions + hook bubble burned in
   -> review queue with scores, reasons, hooks and ready-to-post captions
 ```
 
@@ -51,9 +55,16 @@ Detects hype moments in timestamped stream chat logs, retention-scores candidate
    ```
 3. Clip your own VOD + chat log (JSON, TwitchDownloader chat export, or CSV `time,user,message`):
    ```powershell
-   python -m src.main clip --video path\to\vod.mp4 --chat path\to\chat.json --mode blur
+   python -m src.main clip --video path\to\vod.mp4 --chat path\to\chat.json
    ```
-   - `--mode blur` (default): blurred vertical background + sharp centered 16:9 stream frame.
+   - `--mode split` (default): reference style -- gameplay panel on top
+     (~45% of height), black platform brand bar, facecam panel below
+     (~45%), black strip at the bottom. The facecam is cropped from
+     its corner overlay in the source (bottom-left by default;
+     `facecam` setting accepts other corners, an explicit fractional
+     `x:y:w:h` crop, or `none` for a blurred-fill bottom panel when
+     the source has no facecam).
+   - `--mode blur`: blurred vertical background + sharp centered 16:9 stream frame.
    - `--mode crop`: center-cropped 9:16 vertical frame.
 4. Install optional API publishing dependencies:
    ```powershell
@@ -135,13 +146,13 @@ hold an Instagram viewer's attention. Selection now works differently:
 
 ### Subtitles and motion graphics
 
-- **Subtitles** are burned into each clip, timed to speech, with
-  **word-by-word karaoke highlighting**: the currently-spoken word is
-  highlighted (yellow `#FFD700` by default) via ASS `\k` timing, built
-  into the pipeline. In the web UI settings you can turn the karaoke
-  highlight off or change its colour (presets or any hex colour);
-  settings fields are `caption_highlight` (default `true`) and
-  `caption_highlight_colour` (default `"#FFD700"`). Plus `.srt`/`.vtt`
+- **Subtitles** are burned into each clip, timed to speech. Default
+  style `reference` matches the reference reel: **one uppercase word
+  at a time**, extra-bold white with a thick black outline, centred
+  just above the brand bar, small pop-in per word, no highlight
+  colour. The older `bold`/`minimal` styles keep word-by-word karaoke
+  highlighting (yellow `#FFD700` by default, configurable via
+  `caption_highlight` / `caption_highlight_colour`). Plus `.srt`/`.vtt`
   sidecars per clip. `Auto` uses platform
   caption tracks downloaded with the VOD when available. `Whisper` transcribes
   locally with the optional [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
@@ -150,9 +161,10 @@ hold an Instagram viewer's attention. Selection now works differently:
   "No captions available" instead of faking subtitles. Transcription accuracy
   varies with language, slang, shouting and game audio — treat captions as a
   reviewable draft. English works best.
-- **Motion graphics** (off / subtle / bold): hook card at clip start,
-  spike-score badge at the peak, progress bar, and a gentle punch-in zoom on
-  the spike moment. Implemented with FFmpeg/ASS filters, no extra assets.
+- **Hook bubble**: white bubble with the clip's context line over the
+  gameplay panel for the first ~4 seconds, like the reference.
+  **Motion graphics** (off by default / subtle / bold): spike-score
+  badge, progress bar and punch-in zoom remain available in settings.
 
 ### What it can and can't clip
 
@@ -173,10 +185,12 @@ hold an Instagram viewer's attention. Selection now works differently:
 
 ### Instagram captions and hooks per clip
 
-Each clip card also gets a ready-to-post Instagram caption with 2-3 ranked
-hook options, generated locally (no API keys, no third-party service) from
-the clip's transcript/chat, tier/signals, spike size, timestamp and source
-title/streamer when yt-dlp metadata is available. A humanizer pass strips
+Each clip card also gets a ready-to-post Instagram caption, generated
+locally (no API keys, no third-party service) from the clip's
+transcript. Format: first line is only the clip's context/hook line,
+then a blank line, then one long paragraph about the clip (setup, what
+happens, payoff, streamer credited naturally), then a few hashtags.
+No stream title, peak time, or chat-spike stats in the caption. A humanizer pass strips
 stock AI phrasing and generic hype. Edit the caption in place, tap another
 hook to swap it in, and copy it into Instagram. Hooks/caption/hashtags are
 stored in `queue.json` (`hooks`, `caption`, `hashtags`, `post_caption`).

@@ -146,6 +146,44 @@ def _hashtags(streamer: str, platform: str, signals: Sequence[str],
     return tags[:8]
 
 
+def _long_paragraph(transcript: str, who: str, signals: Sequence[str],
+                    sample_messages: Sequence[str]) -> str:
+    """One long paragraph about the clip, from its own transcript.
+
+    Setup -> build -> payoff in the streamer's own words where the
+    transcript allows; streamer credited in prose; chat reaction in
+    words, never stats. Falls back to an honest short paragraph when
+    there is no usable transcript.
+    """
+    clean = re.sub(r"\[[^\]]*\]", " ", transcript or "")
+    clean = re.sub(r"\s+", " ", clean).strip()
+    sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", clean)
+                 if len(x.split()) >= 3]
+    credit = f"{who} " if who else "The streamer "
+    if sentences:
+        body = " ".join(sentences)
+        words = body.split()
+        if len(words) > 110:
+            body = " ".join(words[:110]).rstrip(",;:") + "…"
+        if not body.endswith((".", "!", "?", "…")):
+            body += "."
+        opening = (f"This is the part of the stream where "
+                   f"{who or 'the streamer'} gets into it properly. ")
+        closing = ""
+        if "chat" in signals:
+            closing = (" Chat was moving fast through the whole thing, "
+                       "which tells you how it landed live.")
+        return humanize(opening + body + closing)
+    chat_note = (" Chat was flying while it happened."
+                 if "chat" in signals else "")
+    return humanize(
+        f"{credit}hits the moment this clip is built around, and the "
+        f"reaction is the whole point -- it builds, it lands, and it "
+        f"does not need any extra context to work.{chat_note} "
+        f"Full stream credit to {who or 'the streamer'}.")
+
+
+
 def generate_post_caption(
     *,
     transcript: str = "",
@@ -158,14 +196,18 @@ def generate_post_caption(
     streamer: str = "",
     platform: str = "",
     default_hashtags: str = "#clips #highlights",
+    hook_text: str = "",
+    topic_label: str = "",
 ) -> Dict[str, Any]:
     """Return {hooks, caption, hashtags, transcript_excerpt, generated_from}.
 
-    Hooks are 2-3 ranked options (original templates in the ig-reel
-    spirit: quote-led, reaction-led, timestamp/curiosity), each with a
-    0-100 score. The caption leads with the top hook (inside Instagram's
-    ~125 visible characters), adds one honest context line naming the
-    measured signal, then hashtags. Nothing is posted anywhere.
+    Caption format (Tanishq, 2026-12-23): first line is only the clip's
+    context/hook line, then a blank line, then one long paragraph about
+    the clip -- setup, what happens, payoff, streamer credited
+    naturally -- then a few hashtags. No stream title, no peak time,
+    no chat-spike/volume stats, no template filler. The paragraph is
+    built from the actual transcript so it describes this clip, not a
+    generic moment. Nothing is posted anywhere.
     """
     signals = list(signals or [])
     if not signals:
@@ -178,37 +220,23 @@ def generate_post_caption(
     quote = _best_quote(transcript or "", sample_messages or [])
     mult = f"{float(multiplier):.1f}x" if multiplier else None
 
-    reaction = {
-        1: "chat and the volume both spiked",
-        2: "chat lost it",
-        3: "the volume spiked",
-    }.get(tier, "chat lost it")
-    signal_line = {
-        1: f"chat spike + volume spike{f' ({mult})' if mult else ''}",
-        2: f"chat spike{f' ({mult} normal chat speed)' if mult else ''}",
-        3: f"audio peak{f' ({mult} median volume)' if mult else ''}",
-    }.get(tier, "chat spike")
+    # Hook/context line: retention hook wins, then topic, then quote.
+    context_line = humanize(" ".join(str(hook_text or "").split()))
+    if not context_line and topic_label:
+        context_line = humanize(str(topic_label).strip())
+    if not context_line and quote:
+        context_line = f"“{quote}”"
+    if not context_line:
+        context_line = (f"{who} losing it on stream" if who
+                        else "The moment everyone reacted to")
 
-    hooks: List[Dict[str, Any]] = []
-    if quote:
-        hooks.append({"text": f"“{quote}”", "formula": "quote", "score": 92})
-        lead = f"{who} said it and {reaction}" if who else f"He said it and {reaction}"
-        hooks.append({"text": lead, "formula": "reaction", "score": 84})
-    if who and title:
-        hooks.append({"text": f"{who} at {timestamp} — {reaction}",
-                      "formula": "timestamp", "score": 78})
-    elif who:
-        hooks.append({"text": f"{who} at {timestamp} — {reaction}",
-                      "formula": "timestamp", "score": 78})
-    hooks.append({"text": f"The {timestamp} moment where {reaction}",
-                  "formula": "curiosity", "score": 72})
-    hooks.append({"text": f"Skip to {timestamp}. That's where it happens",
-                  "formula": "timestamp", "score": 66})
-    if title and not quote:
-        hooks.append({"text": f"From “{title[:60].rstrip()}” — {reaction} at {timestamp}",
-                      "formula": "source", "score": 68})
-
-    # Rank, dedupe, humanize, keep 2-3.
+    hooks: List[Dict[str, Any]] = [
+        {"text": context_line, "formula": "context", "score": 92}]
+    if quote and quote.lower() not in context_line.lower():
+        hooks.append({"text": f"“{quote}”", "formula": "quote", "score": 85})
+    if topic_label and str(topic_label).lower() not in context_line.lower():
+        hooks.append({"text": humanize(str(topic_label)),
+                      "formula": "topic", "score": 80})
     seen, ranked = set(), []
     for hook in sorted(hooks, key=lambda h: -h["score"]):
         text = humanize(hook["text"])
@@ -218,15 +246,11 @@ def generate_post_caption(
         if len(ranked) == 3:
             break
 
-    hashtags = _hashtags(who, platform, signals, default_hashtags)
-    context_bits = []
-    if title:
-        context_bits.append(f"From {title}" + (f" by {who}" if who else ""))
-    elif who:
-        context_bits.append(f"From {who}'s stream")
-    context_bits.append(f"Peak at {timestamp} ({signal_line}).")
+    hashtags = _hashtags(who, platform, signals, default_hashtags)[:5]
+    paragraph = _long_paragraph(transcript or "", who, signals,
+                                sample_messages or [])
     caption = humanize(
-        ranked[0]["text"] + "\n\n" + " ".join(context_bits)
+        ranked[0]["text"] + "\n\n" + paragraph
         + "\n\n" + " ".join(hashtags))
 
     return {

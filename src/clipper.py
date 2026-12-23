@@ -9,6 +9,8 @@ from typing import List, Dict, Any
 from .detect_spikes import SpikeWindow
 from .post_caption import generate_post_caption
 
+from .reference_style import brand_ass, hook_bubble_ass, parse_facecam, split_filter
+
 try:
     from .captions import (
         DEFAULT_HIGHLIGHT_COLOUR, build_ass, normalise_highlight_colour,
@@ -50,7 +52,8 @@ def cut_vertical_reel(
     output_path: Path,
     start: float,
     end: float,
-    mode: str = "blur",
+    mode: str = "split",
+    facecam: str = "bottom-left",
     width: int = 1080,
     height: int = 1920,
     extra_filters: list | None = None,
@@ -61,7 +64,11 @@ def cut_vertical_reel(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     duration = max(1.0, end - start)
 
-    if mode == "crop":
+    if mode == "split":
+        # Reference style, flipped: gameplay panel / black brand bar /
+        # facecam panel / bottom strip (see src/reference_style.py).
+        vf = split_filter(width, height, facecam)
+    elif mode == "crop":
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},setsar=1"
@@ -121,15 +128,16 @@ def build_review_queue(
     video_path: Path,
     windows: List[SpikeWindow],
     output_dir: Path,
-    mode: str = "blur",
+    mode: str = "split",
+    facecam: str = "bottom-left",
     default_hashtags: str = "#clips #highlights",
     fused_by_id: Dict[str, Dict[str, Any]] | None = None,
     caption_cues: list | None = None,
     captions_status: str = "none",
-    caption_style: str = "bold",
+    caption_style: str = "reference",
     caption_highlight: bool = True,
     caption_highlight_color: str = DEFAULT_HIGHLIGHT_COLOUR,
-    motion: str = "subtle",
+    motion: str = "off",
     source_title: str = "",
     streamer: str = "",
     platform: str = "",
@@ -170,6 +178,11 @@ def build_review_queue(
                     clip_cues, style=caption_style,
                     highlight_words=bool(caption_highlight),
                     highlight_color=caption_highlight_color))
+        if mode == "split":
+            ass_docs.append(brand_ass(platform, streamer, duration=duration))
+            hook = str(retention.get("hook_text") or "").strip()
+            if hook:
+                ass_docs.append(hook_bubble_ass(hook))
         if motion in ("subtle", "bold") and build_motion_ass is not None:
             label = fused.get("priority_label") or (
                 "Volume spike" if getattr(window, "source", "chat") == "audio" else "Chat spike")
@@ -192,6 +205,7 @@ def build_review_queue(
             start=window.clip_start,
             end=window.clip_end,
             mode=mode,
+            facecam=facecam,
             extra_filters=extra_filters,
             ass_path=ass_path,
         )
@@ -214,6 +228,8 @@ def build_review_queue(
             streamer=streamer,
             platform=platform,
             default_hashtags=default_hashtags,
+            hook_text=str(retention.get("hook_text") or ""),
+            topic_label=str(retention.get("topic_label") or ""),
         )
         caption = post["caption"]
         hook_text = str(retention.get("hook_text") or "").strip()
@@ -241,6 +257,9 @@ def build_review_queue(
                 "srt_filename": srt_name,
                 "vtt_filename": vtt_name,
                 "motion": motion,
+                "layout_mode": mode,
+                "facecam": facecam if parse_facecam(facecam) else "none (blurred fill fallback)",
+                "caption_style": caption_style,
                 "duration": round(duration, 2),
                 # All retention fields pass through unchanged, including
                 # additive topic/context fields (topic_label,

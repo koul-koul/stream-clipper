@@ -252,7 +252,7 @@ function readSettings() {
     after: num("set-after", 10, 0, 120),
     multiplier: num("set-multiplier", 2.8, 1, 10),
     min_msgs: Math.round(num("set-min-msgs", 5, 1, 1000)),
-    mode: modeInput && modeInput.value === "crop" ? "crop" : "blur",
+    mode: modeInput ? modeInput.value : "split",
     top: Math.round(num("set-top", 5, 1, 20)),
     max_height: Math.round(num("set-max-height", 720, 144, 4320)),
     captions: $("set-captions").value,
@@ -274,7 +274,7 @@ function updateSettingsSummary() {
   const chips = [
     `${s.before}s before · ${s.after}s after`,
     `${s.multiplier}× spike`,
-    s.mode === "blur" ? "Blur fill" : "Centre crop",
+    s.mode === "split" ? "Split (game / face)" : s.mode === "blur" ? "Blur fill" : "Centre crop",
     `Up to ${s.top} clips`,
     `${s.max_height}p`,
     `Subtitles ${s.captions}${s.captions === "off" ? "" : ` (${s.caption_style})`}`,
