@@ -7,8 +7,9 @@ listens for volume spikes, transcribes the promising moments, and
 retention-scores every candidate on what is actually said — then cuts
 vertical 9:16 clips with topic-aware boundaries (never mid-sentence,
 never trailing off-topic) in the reference split-screen style:
-gameplay on the top half, streamer's face on the bottom half, black
-platform brand bar between them, with word-by-word yellow karaoke captions.
+gameplay on the top half, streamer's face on the bottom half, panels
+meeting directly at the centre seam (no brand bar), with word-by-word
+yellow karaoke captions.
 
 - **Signal priority:** 1) chat + volume spike together, 2) chat spike
   only, 3) volume spike only — with a retention quality bar that can
@@ -29,8 +30,8 @@ VOD link (Twitch / YouTube / yt-dlp sites)
   -> transcription of candidate windows only (platform captions or local Whisper)
   -> retention scoring 0-100 (hook, speech, story, chat, volume) + quality bar
   -> topic-context window refinement (setup -> payoff, off-topic trimmed)
-  -> FFmpeg cut to 1080x1920 split-screen (gameplay / brand bar / facecam),
-     karaoke captions + hook bubble burned in
+  -> FFmpeg cut to 1080x1920 split-screen (gameplay over facecam),
+     karaoke captions + coloured hook title burned in
   -> review queue with scores, reasons, hooks and ready-to-post captions
 ```
 
@@ -56,9 +57,9 @@ Detects hype moments in timestamped stream chat logs, retention-scores candidate
    ```powershell
    python -m src.main clip --video path\to\vod.mp4 --chat path\to\chat.json
    ```
-   - `--mode split` (default): reference style -- gameplay panel on top
-     (~45% of height), black platform brand bar, facecam panel below
-     (~45%), black strip at the bottom. The facecam is cropped from
+   - `--mode split` (default): reference style -- gameplay panel on
+     top (half the height), facecam panel directly below it (half),
+     no brand bar or black strips. The facecam is cropped from
      its corner overlay in the source (bottom-left by default;
      `facecam` setting accepts other corners, an explicit fractional
      `x:y:w:h` crop, or `none` for a blurred-fill bottom panel when
@@ -155,8 +156,10 @@ hold an Instagram viewer's attention. Selection now works differently:
   "No captions available" instead of faking subtitles. Transcription accuracy
   varies with language, slang, shouting and game audio — treat captions as a
   reviewable draft. English works best.
-- **Hook bubble**: white bubble with the clip's context line over the
-  gameplay panel for the first ~4 seconds, like the reference.
+- **Hook title**: the clip's topic/context line in vivid pink bold
+  display type (heavy black outline), horizontally centred just
+  above the seam between the two panels -- on the gameplay, never
+  over the creator's face -- for the first ~4 seconds.
   **Motion graphics** (off by default / subtle / bold): spike-score
   badge, progress bar and punch-in zoom remain available in settings.
 

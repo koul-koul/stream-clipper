@@ -9,7 +9,7 @@ from typing import List, Dict, Any
 from .detect_spikes import SpikeWindow
 from .post_caption import generate_post_caption
 
-from .reference_style import brand_ass, hook_bubble_ass, parse_facecam, split_filter
+from .reference_style import hook_title_ass, parse_facecam, split_filter
 
 try:
     from .captions import (
@@ -65,8 +65,8 @@ def cut_vertical_reel(
     duration = max(1.0, end - start)
 
     if mode == "split":
-        # Reference style, flipped: gameplay panel / black brand bar /
-        # facecam panel / bottom strip (see src/reference_style.py).
+        # Reference style, flipped: gameplay panel directly over the
+        # facecam panel, equal halves, no brand bar (reference_style.py).
         vf = split_filter(width, height, facecam)
     elif mode == "crop":
         vf = (
@@ -179,10 +179,11 @@ def build_review_queue(
                     highlight_words=bool(caption_highlight),
                     highlight_color=caption_highlight_color))
         if mode == "split":
-            ass_docs.append(brand_ass(platform, streamer, duration=duration))
+            # No brand bar (removed 2026-12-23): only the coloured
+            # hook/topic title centred just above the panel seam.
             hook = str(retention.get("hook_text") or "").strip()
             if hook:
-                ass_docs.append(hook_bubble_ass(hook))
+                ass_docs.append(hook_title_ass(hook))
         if motion in ("subtle", "bold") and build_motion_ass is not None:
             label = fused.get("priority_label") or (
                 "Volume spike" if getattr(window, "source", "chat") == "audio" else "Chat spike")

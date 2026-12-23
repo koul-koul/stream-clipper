@@ -4,18 +4,21 @@ Measured from the reference (720x1280, 57.3s, 30fps), then flipped per
 Tanishq's instruction: the reference stacks facecam over gameplay; ours
 stacks gameplay/clip over facecam. Everything else mirrors it:
 
-- Canvas 9:16. Two stacked panels, each ~44.9% of canvas height
-  (575/1280), separated by a solid black brand bar ~4.3% (55/1280),
-  with a ~5.5% black strip left at the very bottom (platform UI zone).
-- Brand bar: platform wordmark left in the platform colour, channel
-  URL centred in white bold uppercase (reference: green "KICK" +
-  "KICK.COM/LOSPOLLOSTV").
+- Canvas 9:16. Two stacked panels meeting directly at the centre
+  seam, each exactly half the canvas height (960px at 1080x1920).
+  Tanishq removed the reference's black brand bar (platform wordmark
+  + channel handle) and the bottom strip on 2026-12-23; the freed
+  height is split evenly between the two panels, so the reel is a
+  clean two-panel fill with no black bands.
 - Captions: unchanged -- existing yellow word-by-word karaoke
   (Tanishq cancelled the subtitle restyle, 2026-12-23).
-- Hook/title: white rounded bubble, black sentence-case text, shown
-  for the first seconds over the content panel (reference: just under
-  the brand bar; flipped: top of the gameplay panel, clear of the
-  caption seam).
+- Hook/title: the clip's topic line, horizontally centred just
+  above the centre seam (bottom of the gameplay panel, never on the
+  creator's face), shown for the first ~4 seconds. Vivid pink bold
+  display type -- a different face from the Arial karaoke subtitles
+  but the same punchy feel -- with a heavy black outline/shadow so
+  it reads over any gameplay (Tanishq, 2026-12-23; replaces the
+  reference's white bubble).
 - Cutting: hard jump cuts between beats, silences/pauses kept only
   where they are the reaction; no transitions, no progress bar, no
   spike badges. Occasional meme/brand sticker pop-ins are editorial,
@@ -36,17 +39,16 @@ corner presets + explicit crop are the honest, predictable version.
 """
 from __future__ import annotations
 
-# Fractions of canvas height, measured on the 720x1280 reference.
-PANEL_RATIO = 575 / 1280      # each stacked panel
-BAR_RATIO = 55 / 1280         # black brand bar between panels
-# Remainder (~5.5%) is the bottom black strip.
+# Each panel is exactly half the canvas: the reference's brand bar
+# and bottom strip were removed and their height given to the panels.
+PANEL_RATIO = 0.5
 
-PLATFORM_BRAND = {
-    # platform -> (wordmark, ASS colour &HAABBGGRR, url template)
-    "kick": ("KICK", "&H0000FF53", "KICK.COM/{handle}"),        # kick green
-    "twitch": ("TWITCH", "&H00FF7D91", "TWITCH.TV/{handle}"),   # twitch purple
-    "youtube": ("YOUTUBE", "&H000000FF", "YOUTUBE.COM/@{handle}"),
-}
+# Hook/title styling: vivid pink (#FF2E88, ASS &HAABBGGRR) in a bold
+# display face distinct from the subtitles' Arial, heavy black
+# outline + shadow for readability over gameplay.
+HOOK_FONT = "Noto Sans Display"
+HOOK_COLOUR = "&H00882EFF"        # #FF2E88 vivid pink
+HOOK_OUTLINE_COLOUR = "&H00000000"  # black
 
 # Corner facecam presets as fractional (x, y, w, h) of the source frame.
 # Typical overlays are ~25% wide, 16:9-ish; height follows the panel
@@ -86,109 +88,79 @@ def parse_facecam(value):
 
 
 def layout_heights(height: int):
-    """(panel_h, bar_h, bottom_strip_h) for a canvas height, even numbers."""
-    panel = int(round(height * PANEL_RATIO)) // 2 * 2
-    bar = int(round(height * BAR_RATIO)) // 2 * 2
-    strip = height - 2 * panel - bar
-    return panel, bar, strip
+    """(gameplay_h, face_h) for a canvas height: equal halves, even.
+
+    The panels meet at the centre seam with no bar or strip between
+    or below them, so the two heights always sum to ``height``.
+    """
+    top = (height // 2) // 2 * 2
+    return top, height - top
 
 
 def split_filter(width: int = 1080, height: int = 1920,
                  facecam=DEFAULT_FACECAM) -> str:
-    """FFmpeg filtergraph: gameplay panel / black bar / facecam panel.
+    """FFmpeg filtergraph: gameplay panel directly over facecam panel.
 
-    Gameplay is the full source frame scaled to fill the top panel
+    Gameplay is the full source frame scaled to fill the top half
     (centre-crop, like the reference's content panel). The facecam
-    corner crop fills the bottom panel the same way. With no facecam
+    corner crop fills the bottom half the same way. With no facecam
     the bottom panel is blurred darkened gameplay fill.
     """
-    panel, bar, strip = layout_heights(height)
+    top, bottom = layout_heights(height)
     crop = parse_facecam(facecam)
     if crop is None:
-        face = (f"[face_src]scale={width}:{panel}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{panel},gblur=sigma=28,eq=brightness=-0.18[face]")
+        face = (f"[face_src]scale={width}:{bottom}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{bottom},gblur=sigma=28,eq=brightness=-0.18[face]")
     else:
         x, y, w, h = crop
         face = (f"[face_src]crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f},"
-                f"scale={width}:{panel}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{panel}[face]")
+                f"scale={width}:{bottom}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{bottom}[face]")
     return (
-        f"split=3[game_src][face_src][bar_src];"
-        f"[game_src]scale={width}:{panel}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{panel}[game];"
+        f"split=2[game_src][face_src];"
+        f"[game_src]scale={width}:{top}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{top}[game];"
         f"{face};"
-        f"[bar_src]scale={width}:{bar + strip},"
-        f"drawbox=x=0:y=0:w={width}:h={bar + strip}:color=black:t=fill,"
-        f"split=2[bar_full][strip_full];"
-        f"[bar_full]crop={width}:{bar}:0:0[bar];"
-        f"[strip_full]crop={width}:{strip}:0:{bar}[strip];"
-        f"[game][bar][face][strip]vstack=inputs=4,setsar=1"
+        f"[game][face]vstack=inputs=2,setsar=1"
     )
 
 
-def brand_ass(platform: str = "", streamer: str = "",
-              width: int = 1080, height: int = 1920,
-              duration: float = 3600.0) -> str:
-    """ASS overlay for the black brand bar (wordmark + channel URL)."""
-    panel, bar, _strip = layout_heights(height)
-    key = str(platform or "").strip().lower()
-    wordmark, colour, url_tpl = PLATFORM_BRAND.get(
-        key, ((key.upper() or "STREAM"), "&H00FFFFFF", "{handle}"))
-    handle = str(streamer or "").strip().lstrip("@")
-    url = url_tpl.format(handle=handle.upper()) if handle else ""
-    bar_mid_y = panel + bar // 2
-    word_size = max(20, round(bar * 0.72))
-    url_size = max(16, round(bar * 0.42))
-    lines = [
-        "[Script Info]", "Title: Brand bar", "ScriptType: v4.00+",
-        f"PlayResX: {width}", f"PlayResY: {height}", "WrapStyle: 2",
-        "ScaledBorderAndShadow: yes", "",
-        "[V4+ Styles]",
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
-        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
-        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
-        "Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Brand,Arial,{word_size},{colour},{colour},&H00000000,"
-        f"&H00000000,-1,0,0,0,100,100,0,0,1,0,0,4,36,36,0,1",
-        f"Style: BrandUrl,Arial,{url_size},&H00FFFFFF,&H00FFFFFF,"
-        f"&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,36,36,0,1",
-        "", "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
-        "MarginV, Effect, Text",
-        f"Dialogue: 0,0:00:00.00,{_ass_time(duration)},Brand,,0,0,0,,"
-        f"{{\\an4\\pos({round(width*0.045)},{bar_mid_y})}}{wordmark}",
-    ]
-    if url:
-        lines.append(
-            f"Dialogue: 0,0:00:00.00,{_ass_time(duration)},BrandUrl,,0,0,0,,"
-            f"{{\\an5\\pos({round(width*0.62)},{bar_mid_y})}}{url}")
-    return "\n".join(lines) + "\n"
+def hook_title_ass(hook_text: str, width: int = 1080, height: int = 1920,
+                   show_seconds: float = 4.0) -> str:
+    """Coloured hook/topic title centred just above the panel seam.
 
-
-def hook_bubble_ass(hook_text: str, width: int = 1080, height: int = 1920,
-                    show_seconds: float = 4.0) -> str:
-    """White bubble hook title over the top of the gameplay panel.
-
-    Reference: white rounded rectangle, black sentence-case text, two
-    lines, first seconds only. ASS opaque-box (BorderStyle 3) is the
-    closest burn-in equivalent; corners are square, not rounded.
+    Horizontally centred, bottom-anchored a small margin above the
+    boundary between the gameplay (top) and face (bottom) panels, so
+    it sits on the gameplay and never covers the creator's face.
+    Bold display face (different from the subtitles' Arial, similar
+    punchy feel) in vivid pink with a heavy black outline and shadow.
+    Shown for the first ``show_seconds`` only; wraps to at most two
+    balanced lines.
     """
     text = " ".join(str(hook_text or "").split())
     if not text:
         return ""
-    # Wrap to ~26 chars/line, max 2 lines, like the reference bubble.
-    words, lines_out, cur = text.split(), [], ""
-    for word in words:
-        if len(cur) + len(word) + 1 > 26 and cur:
-            lines_out.append(cur); cur = word
-        else:
-            cur = f"{cur} {word}".strip()
-    if cur:
-        lines_out.append(cur)
-    rendered = "\\N".join(lines_out[:2])
-    font_size = max(24, round(width * 0.046))
+    # Balanced wrap: one line if short, else split near the middle so
+    # both lines are similar width (centred title, not a left rag).
+    words = text.split()
+    if len(text) <= 24 or len(words) == 1:
+        rendered = text
+    else:
+        best, best_diff = 1, None
+        for i in range(1, len(words)):
+            diff = abs(len(" ".join(words[:i])) - len(" ".join(words[i:])))
+            if best_diff is None or diff < best_diff:
+                best, best_diff = i, diff
+        rendered = " ".join(words[:best]) + "\\N" + " ".join(words[best:])
+    font_size = max(28, round(width * 0.058))       # ~63px at 1080 wide
+    outline = max(3.0, width * 0.0075)              # ~8px heavy outline
+    shadow = max(2.0, width * 0.0037)               # ~4px
+    seam_y = layout_heights(height)[0]
+    # Bottom-anchor just above the seam: clear of the face panel,
+    # close enough to read as sitting on the boundary.
+    pos_y = seam_y - max(16, round(height * 0.014))
     return "\n".join([
-        "[Script Info]", "Title: Hook bubble", "ScriptType: v4.00+",
+        "[Script Info]", "Title: Hook title", "ScriptType: v4.00+",
         f"PlayResX: {width}", f"PlayResY: {height}", "WrapStyle: 2",
         "ScaledBorderAndShadow: yes", "",
         "[V4+ Styles]",
@@ -196,13 +168,14 @@ def hook_bubble_ass(hook_text: str, width: int = 1080, height: int = 1920,
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Hook,Arial,{font_size},&H00000000,&H00000000,&H00FFFFFF,"
-        f"&H00FFFFFF,0,0,0,0,100,100,0,0,3,18,0,7,54,54,54,1",
+        f"Style: Hook,{HOOK_FONT},{font_size},{HOOK_COLOUR},{HOOK_COLOUR},"
+        f"{HOOK_OUTLINE_COLOUR},&H64000000,-1,0,0,0,100,100,0,0,1,"
+        f"{outline:.1f},{shadow:.1f},2,48,48,0,1",
         "", "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
         "MarginV, Effect, Text",
         f"Dialogue: 0,0:00:00.00,{_ass_time(show_seconds)},Hook,,0,0,0,,"
-        f"{{\\an7\\pos({round(width*0.05)},{round(height*0.028)})}}{rendered}",
+        f"{{\\an2\\pos({width // 2},{pos_y})}}{rendered}",
     ]) + "\n"
 
 

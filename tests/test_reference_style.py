@@ -2,20 +2,27 @@ import unittest
 
 from src.post_caption import generate_post_caption
 from src.reference_style import (
-    brand_ass, hook_bubble_ass, layout_heights, parse_facecam, split_filter,
+    HOOK_COLOUR, HOOK_FONT, hook_title_ass, layout_heights, parse_facecam,
+    split_filter,
 )
 
 
 class LayoutTests(unittest.TestCase):
-    def test_measured_proportions(self):
-        panel, bar, strip = layout_heights(1920)
-        self.assertEqual((panel, bar), (862, 82))
-        self.assertEqual(2 * panel + bar + strip, 1920)
+    def test_equal_halves_no_bar_or_strip(self):
+        # Brand bar + bottom strip removed 2026-12-23: clean
+        # two-panel fill, panels meet at the centre seam.
+        top, bottom = layout_heights(1920)
+        self.assertEqual((top, bottom), (960, 960))
+        self.assertEqual(top + bottom, 1920)
 
     def test_split_filter_gameplay_over_facecam(self):
         vf = split_filter(1080, 1920, "bottom-left")
-        self.assertIn("[game][bar][face][strip]vstack=inputs=4", vf)
+        self.assertIn("[game][face]vstack=inputs=2", vf)
         self.assertIn("crop=iw*0.2500:ih*0.2800:iw*0.0000:ih*0.7200", vf)
+        self.assertIn("scale=1080:960", vf)
+        self.assertNotIn("drawbox", vf)   # no black brand bar
+        self.assertNotIn("[bar]", vf)
+        self.assertNotIn("[strip]", vf)
 
     def test_no_facecam_falls_back_to_blur_fill(self):
         self.assertIsNone(parse_facecam("none"))
@@ -25,14 +32,24 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(parse_facecam("0.7:0.6:0.3:0.4"), (0.7, 0.6, 0.3, 0.4))
         self.assertIsNotNone(parse_facecam("bogus"))  # default preset
 
-    def test_brand_bar_platform_and_url(self):
-        ass = brand_ass("twitch", "Zy0xxx", duration=30)
-        self.assertIn("TWITCH", ass)
-        self.assertIn("TWITCH.TV/ZY0XXX", ass)
+    def test_hook_title_centred_above_seam_coloured(self):
+        ass = hook_title_ass("Zy0xxx on why C6 shouldn't be single target")
+        # Horizontally centred (x=540), bottom-anchored just above
+        # the 960px seam -- on the gameplay, not the creator's face.
+        self.assertIn(r"{\an2\pos(540,933)}", ass)
+        # Vivid colour, display font distinct from subtitle Arial,
+        # heavy outline, no white bubble (BorderStyle 1, not 3).
+        self.assertIn(HOOK_COLOUR, ass)
+        self.assertIn(HOOK_FONT, ass)
+        self.assertNotIn(",Arial,", ass)
+        self.assertIn(",1,8.1,4.0,2,", ass)
+        # Balanced two-line wrap, first ~4 seconds only.
+        self.assertIn(r"Zy0xxx on why C6\Nshouldn't be single target", ass)
+        self.assertIn("0:00:04.00", ass)
 
-    def test_hook_bubble(self):
-        self.assertIn("Hook", hook_bubble_ass("He tries it live"))
-        self.assertEqual(hook_bubble_ass(""), "")
+    def test_hook_title_empty_and_short(self):
+        self.assertEqual(hook_title_ass(""), "")
+        self.assertIn("He tries it live", hook_title_ass("He tries it live"))
 
 
 class PostCaptionFormatTests(unittest.TestCase):
