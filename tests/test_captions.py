@@ -414,8 +414,8 @@ class ClipperKaraokeThreadingTests(unittest.TestCase):
     def test_default_pipeline_yellow_karaoke_and_topic_passthrough(self):
         with tempfile.TemporaryDirectory() as tmp:
             item, ass = self._run_queue(tmp)
-        self.assertNotIn("&H0000D7FF", ass)  # reference: plain white
-        self.assertIn("HELLO", ass)  # single uppercase words
+        self.assertIn("&H0000D7FF", ass)
+        self.assertIn("\\k", ass)
         self.assertTrue(item["caption_highlight"])
         self.assertEqual(item["caption_highlight_color"], "#FFD700")
         self.assertEqual(item["topic_label"], "storytime")
@@ -425,7 +425,7 @@ class ClipperKaraokeThreadingTests(unittest.TestCase):
     def test_custom_colour_and_highlight_off_threaded(self):
         with tempfile.TemporaryDirectory() as tmp:
             item, ass = self._run_queue(
-                tmp, caption_style="bold", caption_highlight_color="#112233")
+                tmp, caption_highlight_color="#112233")
         self.assertIn("&H00332211", ass)
         self.assertEqual(item["caption_highlight_color"], "#112233")
         with tempfile.TemporaryDirectory() as tmp:

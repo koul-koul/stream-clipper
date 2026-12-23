@@ -134,7 +134,7 @@ def build_review_queue(
     fused_by_id: Dict[str, Dict[str, Any]] | None = None,
     caption_cues: list | None = None,
     captions_status: str = "none",
-    caption_style: str = "reference",
+    caption_style: str = "bold",
     caption_highlight: bool = True,
     caption_highlight_color: str = DEFAULT_HIGHLIGHT_COLOUR,
     motion: str = "off",

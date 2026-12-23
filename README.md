@@ -8,15 +8,14 @@ retention-scores every candidate on what is actually said — then cuts
 vertical 9:16 clips with topic-aware boundaries (never mid-sentence,
 never trailing off-topic) in the reference split-screen style:
 gameplay on the top half, streamer's face on the bottom half, black
-platform brand bar between them, and one big uppercase word at a
-time for captions.
+platform brand bar between them, with word-by-word yellow karaoke captions.
 
 - **Signal priority:** 1) chat + volume spike together, 2) chat spike
   only, 3) volume spike only — with a retention quality bar that can
   veto every tier, so loud-but-empty moments never become clips.
 - **Proven live:** clips produced by this pipeline are published on
   Instagram at [@streamclips183](https://www.instagram.com/streamclips183).
-- **180 automated tests**, dark/minimal local web UI, no build step.
+- **178 automated tests**, dark/minimal local web UI, no build step.
 
 > Only clip streams you own or have explicit creator permission to
 > repost (e.g. official creator clipping programs).
@@ -31,7 +30,7 @@ VOD link (Twitch / YouTube / yt-dlp sites)
   -> retention scoring 0-100 (hook, speech, story, chat, volume) + quality bar
   -> topic-context window refinement (setup -> payoff, off-topic trimmed)
   -> FFmpeg cut to 1080x1920 split-screen (gameplay / brand bar / facecam),
-     single-word captions + hook bubble burned in
+     karaoke captions + hook bubble burned in
   -> review queue with scores, reasons, hooks and ready-to-post captions
 ```
 
@@ -146,13 +145,8 @@ hold an Instagram viewer's attention. Selection now works differently:
 
 ### Subtitles and motion graphics
 
-- **Subtitles** are burned into each clip, timed to speech. Default
-  style `reference` matches the reference reel: **one uppercase word
-  at a time**, extra-bold white with a thick black outline, centred
-  just above the brand bar, small pop-in per word, no highlight
-  colour. The older `bold`/`minimal` styles keep word-by-word karaoke
-  highlighting (yellow `#FFD700` by default, configurable via
-  `caption_highlight` / `caption_highlight_colour`). Plus `.srt`/`.vtt`
+- **Subtitles** are burned into each clip, timed to speech, with   **word-by-word karaoke highlighting**: the currently-spoken word is   highlighted (yellow `#FFD700` by default) via ASS `\k` timing, built   into the pipeline. In the web UI settings you can turn the karaoke   highlight off or change its colour (presets or any hex colour);   settings fields are `caption_highlight` (default `true`) and   `caption_highlight_colour` (default `"#FFD700"`). 
+  Plus `.srt`/`.vtt`
   sidecars per clip. `Auto` uses platform
   caption tracks downloaded with the VOD when available. `Whisper` transcribes
   locally with the optional [faster-whisper](https://github.com/SYSTRAN/faster-whisper)

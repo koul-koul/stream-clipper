@@ -10,12 +10,8 @@ stacks gameplay/clip over facecam. Everything else mirrors it:
 - Brand bar: platform wordmark left in the platform colour, channel
   URL centred in white bold uppercase (reference: green "KICK" +
   "KICK.COM/LOSPOLLOSTV").
-- Captions: ONE word at a time, uppercase, extra-bold white sans,
-  thick black outline, centred horizontally at the seam between the
-  panels, inside the facecam panel's edge nearest the seam (reference:
-  bottom edge of the top facecam panel; flipped: top edge of the
-  bottom facecam panel). No highlight colour -- the word simply
-  replaces the previous word, timed to speech, with a small pop-in.
+- Captions: unchanged -- existing yellow word-by-word karaoke
+  (Tanishq cancelled the subtitle restyle, 2026-12-23).
 - Hook/title: white rounded bubble, black sentence-case text, shown
   for the first seconds over the content panel (reference: just under
   the brand bar; flipped: top of the gameplay panel, clear of the

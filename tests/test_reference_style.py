@@ -1,6 +1,5 @@
 import unittest
 
-from src.captions import Cue, build_ass
 from src.post_caption import generate_post_caption
 from src.reference_style import (
     brand_ass, hook_bubble_ass, layout_heights, parse_facecam, split_filter,
@@ -34,23 +33,6 @@ class LayoutTests(unittest.TestCase):
     def test_hook_bubble(self):
         self.assertIn("Hook", hook_bubble_ass("He tries it live"))
         self.assertEqual(hook_bubble_ass(""), "")
-
-
-class ReferenceCaptionTests(unittest.TestCase):
-    def test_one_uppercase_word_at_a_time(self):
-        cue = Cue(0, 2, "hello brave world",
-                  words=[(0, 0.6, "hello"), (0.6, 1.3, "brave"),
-                         (1.3, 2.0, "world")])
-        ass = build_ass([cue], style="reference")
-        for word in ("HELLO", "BRAVE", "WORLD"):
-            self.assertIn(word, ass)
-        self.assertNotIn("\\k", ass)
-        self.assertNotIn("&H0000D7FF", ass)  # no yellow highlight
-
-    def test_no_word_timings_split_evenly(self):
-        ass = build_ass([Cue(0, 3, "one two three")], style="reference")
-        self.assertIn("ONE", ass)
-        self.assertIn("THREE", ass)
 
 
 class PostCaptionFormatTests(unittest.TestCase):

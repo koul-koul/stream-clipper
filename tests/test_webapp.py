@@ -190,7 +190,7 @@ class TestValidation(WebAppTestCase):
         settings = webapp.validate_settings({})
         self.assertEqual(settings["captions"], "auto")
         self.assertEqual(settings["retention_threshold"], 45.0)
-        self.assertEqual(settings["caption_style"], "reference")
+        self.assertEqual(settings["caption_style"], "bold")
         self.assertEqual(settings["motion"], "off")
         settings = webapp.validate_settings(
             {"captions": "whisper", "caption_style": "minimal", "motion": "off"})

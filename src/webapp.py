@@ -113,7 +113,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     # (integrated by the coordinator); the API validates and carries these
     # settings so the frontend contract is stable.
     "captions": "auto",        # off | auto (platform, else whisper) | whisper
-    "caption_style": "reference",   # reference | bold | minimal
+    "caption_style": "bold",   # bold | minimal
     # Word-by-word karaoke captions are built in and on by default: the
     # currently-spoken word is highlighted amber-yellow. Colour accepts
     # #RRGGBB hex or a named preset; invalid values fall back to yellow.
@@ -278,7 +278,7 @@ def validate_settings(raw: Any) -> Dict[str, Any]:
         settings["mode"] = raw["mode"]
     for key, allowed in (
         ("captions", ("off", "auto", "whisper")),
-        ("caption_style", ("reference", "bold", "minimal")),
+        ("caption_style", ("bold", "minimal")),
         ("motion", ("off", "subtle", "bold")),
     ):
         if key in raw:
@@ -657,7 +657,7 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
         output_dir=clips_dir, mode=settings["mode"],
         fused_by_id=fused_by_id, caption_cues=cues,
         captions_status=captions_status,
-        caption_style=settings.get("caption_style", "reference"),
+        caption_style=settings.get("caption_style", "bold"),
         caption_highlight=settings.get("caption_highlight", True),
         caption_highlight_color=settings.get(
             "caption_highlight_color", DEFAULT_HIGHLIGHT_COLOUR),
