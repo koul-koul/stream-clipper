@@ -16,7 +16,7 @@ yellow karaoke captions.
   veto every tier, so loud-but-empty moments never become clips.
 - **Proven live:** clips produced by this pipeline are published on
   Instagram at [@streamclips183](https://www.instagram.com/streamclips183).
-- **178 automated tests**, dark/minimal local web UI, no build step.
+- **189 automated tests**, dark/minimal local web UI, no build step.
 
 > Only clip streams you own or have explicit creator permission to
 > repost (e.g. official creator clipping programs).
@@ -127,8 +127,14 @@ hold an Instagram viewer's attention. Selection now works differently:
   for a cold viewer to follow, and end when that topic/sentence
   completes or pays off, trimming trailing off-topic drift even if chat
   is still spiking. Context completeness/coherence is scored, and each
-  clip carries a topic label plus a context reason. Roughly 15-45s,
-  dead air trimmed. The first ~2 seconds show a truthful on-screen
+  clip carries a topic label plus a context reason. Sentence
+  completion is enforced at both edges (`refine_window`): a clip must
+  not cut while the speaker is still talking, so the end extends to
+  sentence/topic completion — terminal punctuation, a pause, or no
+  continuation — past the soft max up to a hard 2-minute cap, and
+  otherwise trims back to the last complete sentence; the start is
+  treated the same way, and incomplete edges are heavily penalised in
+  scoring. Roughly 15-45s, dead air trimmed. The first ~2 seconds show a truthful on-screen
   hook quote from the transcript; captions are large, word-by-word,
   and inside the Instagram safe zone.
 - **Explainability**: each clip shows its retention score, breakdown
@@ -204,7 +210,7 @@ the CLI with `--live`.
 
 ## Tests
 
-164 tests covering platform detection, chat/volume fusion, retention
+189 tests covering platform detection, chat/volume fusion, retention
 scoring, topic-context boundaries, karaoke caption timing, selection
 fairness, and the web API lifecycle:
 

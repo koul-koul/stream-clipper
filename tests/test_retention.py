@@ -162,7 +162,13 @@ class TestSemanticScoring(unittest.TestCase):
             {"retention_score", "retention_breakdown", "retention_passed",
              "retention_threshold", "retention_reasons", "rejection_reasons",
              "hook_text", "transcript_excerpt", "word_count",
-             "words_per_second", "unique_ratio", "missing_signals"})
+             "words_per_second", "unique_ratio", "missing_signals",
+             "topic_label", "context_reason", "context_score",
+             "retention_unverified"})
+        self.assertTrue(data["topic_label"])
+        self.assertIn("Topic:", data["context_reason"])
+        self.assertGreater(data["context_score"], 50.0)
+        self.assertFalse(data["retention_unverified"])
         self.assertEqual(set(data["retention_breakdown"]),
                          {"chat", "volume", "speech", "semantic", "story"})
         self.assertEqual(data["retention_threshold"], DEFAULT_THRESHOLD)
@@ -260,7 +266,20 @@ class TestProposeTranscriptWindows(unittest.TestCase):
             bland + interesting + production, duration=600)
         self.assertTrue(windows)
         best = windows[0]
-        self.assertEqual(set(best), {"start", "end", "peak_time", "transcript"})
+        self.assertEqual(set(best),
+                         {"start", "end", "peak_time", "transcript",
+                          "topic_label", "context_reason", "context_score"})
+        self.assertTrue(best["topic_label"])
+        self.assertTrue(best["context_reason"])
+        # Near-duplicate containment: no two proposals overlap by half
+        # or more of the shorter window.
+        for i, window in enumerate(windows):
+            for other in windows[i + 1:]:
+                overlap = max(0.0, min(window["end"], other["end"])
+                              - max(window["start"], other["start"]))
+                shorter = min(window["end"] - window["start"],
+                              other["end"] - other["start"])
+                self.assertLess(overlap / shorter, 0.5)
         # Best window is the story, not the bland or production sections.
         self.assertGreaterEqual(best["start"], 190.0)
         self.assertLessEqual(best["end"], 240.0)
@@ -429,6 +448,169 @@ class TestPeakContainmentAndCaptionStyles(unittest.TestCase):
             tier=3, chat_multiplier=0.0, volume_multiplier=2.0,
             sample_messages=["OMG!!!", "NO WAY", "CLIP IT"])
         self.assertEqual(score.chat, 0.0)
+
+
+def topic_story_cues(unpunctuated=False):
+    """Prior topic, then a setup->payoff topic, then off-topic drift."""
+    lines = [
+        (0, 5, "The weather in London was rainy all morning today."),
+        (5, 10, "Traffic on the bridge moved slowly for everyone driving."),
+        (10, 15, "Listen, yesterday my brother hid ten thousand dollars "
+                "in the studio."),
+        (15, 20, "Wait, what happened when Drake opened the studio door?"),
+        (20, 25, "He laughed and finally gave the money back to my "
+                "brother."),
+        (25, 30, "Anyway, the football match starts later and tickets "
+                "are expensive."),
+        (30, 35, "The stadium food and parking will cost a fortune "
+                "tonight."),
+    ]
+    if unpunctuated:
+        lines = [(s, e, text.lower().rstrip(".?")) for s, e, text in lines]
+    return [Cue(s, e, text) for s, e, text in lines]
+
+
+class TestTopicContext(unittest.TestCase):
+    def test_refine_starts_at_setup_and_trims_off_topic_drift(self):
+        # Peak inside the topic (15-20s); the clip must start where the
+        # setup begins (10s, not the prior weather topic, not
+        # mid-sentence) and end when the topic completes (25s), before
+        # the "anyway" football drift.
+        start, end, info = refine_window(16, 24, 17, topic_story_cues(),
+                                         duration=60)
+        self.assertEqual((start, end), (10.0, 25.0))
+        self.assertIn("topic/setup boundary", info["start_reason"])
+        self.assertIn("off-topic drift", info["end_reason"])
+        self.assertTrue(info["topic_label"])
+        self.assertIn("ends when the topic completes",
+                      info["context_reason"])
+        self.assertGreater(info["context_score"], 75.0)
+
+    def test_refine_peak_in_pause_includes_payoff_sentence(self):
+        # Chat spikes in the pause just before the payoff line lands;
+        # ending at the topic boundary there would cut the payoff.
+        lines = [
+            (90, 95, "His kit should not be single target at all."),
+            (95, 100, "That has nothing to do with the lore."),
+            (100, 102, "That has nothing to do with the lore."),
+            (105, 112, "And listen, I have died on her many times "
+                       "because I press E and I am too slow."),
+            (112, 114, "I die before the shield comes out."),
+            (120, 125, "Anyway, football starts in an hour tonight."),
+        ]
+        cues = [Cue(s, e, text) for s, e, text in lines]
+        start, end, info = refine_window(95, 115, 101, cues, duration=200)
+        self.assertLessEqual(start, 101)
+        self.assertGreaterEqual(end, 114.0)
+        self.assertTrue(info["contains_peak"])
+
+    def test_refine_topic_boundaries_unpunctuated(self):
+        # Same boundaries from discourse markers/content shift alone,
+        # with lowercase unpunctuated auto-captions.
+        start, end, info = refine_window(
+            16, 24, 17, topic_story_cues(unpunctuated=True), duration=60)
+        self.assertEqual((start, end), (10.0, 25.0))
+        self.assertTrue(info["contains_peak"])
+
+    def test_off_topic_drift_penalised_in_scoring(self):
+        cues = topic_story_cues()
+        clean = score_candidate(start=10, end=25, peak_time=17, cues=cues,
+                                volume_multiplier=3.0, chat_multiplier=3.0)
+        drift = score_candidate(start=10, end=35, peak_time=17, cues=cues,
+                                volume_multiplier=3.0, chat_multiplier=3.0)
+        self.assertTrue(clean.passed, clean.to_dict())
+        self.assertLess(drift.context_score, clean.context_score - 10.0)
+        self.assertLess(drift.total, clean.total - 5.0)
+        self.assertIn("off-topic drift", drift.context_reason)
+        self.assertEqual(clean.topic_label, drift.topic_label)
+
+    def test_mid_sentence_start_and_end_penalised(self):
+        cues = topic_story_cues()
+        aligned = score_candidate(start=10, end=25, peak_time=17,
+                                  cues=cues, volume_multiplier=3.0)
+        mid = score_candidate(start=12.5, end=27.5, peak_time=17,
+                              cues=cues, volume_multiplier=3.0)
+        self.assertLess(mid.context_score, aligned.context_score - 30.0)
+        self.assertLess(mid.story, aligned.story - 20.0)
+        self.assertLess(mid.total, aligned.total - 10.0)
+        self.assertIn("mid-sentence", mid.context_reason)
+        self.assertFalse(mid.passed)
+
+    def test_refine_extends_end_to_sentence_completion(self):
+        # Regression (sample v4): the window ended on "That one, fair
+        # enough," while the speaker was still finishing the sentence.
+        # Refinement must extend through the completion, not cut there.
+        lines = [
+            (0, 5, "Wait, hold on, listen to this story from last night."),
+            (5, 10, "I died on her many times because I press E and "
+                    "I am too slow."),
+            (10, 13, "And then I die before the shield comes out."),
+            (13, 15, "That is a skill issue."),
+            (15, 17, "That one, fair enough,"),
+            (17, 19, "I am dumb."),
+            (19, 21, "Fair enough, I am dumb."),
+            (24, 29, "Anyway, the football match starts later tonight."),
+        ]
+        cues = [Cue(s, e, text) for s, e, text in lines]
+        start, end, info = refine_window(2, 17, 12, cues, duration=60)
+        self.assertGreaterEqual(end, 19.0, info)
+        self.assertTrue(info["ends_sentence_complete"], info)
+
+    def test_refine_extends_start_to_sentence_beginning(self):
+        lines = [
+            (0, 5, "Wait, hold on, listen to this story from last night."),
+            (5, 8, "because the shield never came out in time"),
+            (8, 11, "and that is why I died in the domain."),
+            (11, 16, "Everyone in chat screamed and laughed at me."),
+            (16, 21, "He gave the money back to my brother after that."),
+        ]
+        cues = [Cue(s, e, text) for s, e, text in lines]
+        start, end, info = refine_window(6, 20, 13, cues, duration=60)
+        self.assertLessEqual(start, 5.0, info)
+        self.assertTrue(info["starts_sentence_complete"], info)
+
+    def test_incomplete_end_heavily_penalised_in_scoring(self):
+        # Same window, but ending on the dangling fragment vs after
+        # the sentence completes: the fragment end must score far
+        # worse even though it is shorter/tidier.
+        lines = [
+            (0, 5, "Wait, hold on, listen to this story from last night."),
+            (5, 10, "I died on her many times because I press E and "
+                    "I am too slow."),
+            (10, 15, "And then I die before the shield comes out."),
+            (15, 17, "That one, fair enough,"),
+            (17, 19, "I am dumb."),
+            (22, 27, "Anyway, the football match starts later tonight."),
+        ]
+        cues = [Cue(s, e, text) for s, e, text in lines]
+        cut = score_candidate(start=0, end=17, peak_time=12, cues=cues,
+                              volume_multiplier=3.0, chat_multiplier=3.0)
+        complete = score_candidate(start=0, end=19, peak_time=12,
+                                   cues=cues, volume_multiplier=3.0,
+                                   chat_multiplier=3.0)
+        self.assertLess(cut.context_score,
+                        complete.context_score - 25.0)
+        self.assertLess(cut.total, complete.total - 8.0)
+        self.assertIn("ends mid-sentence", cut.context_reason)
+
+    def test_music_only_captions_unverified_fallback(self):
+        # Caption track with only [music] markers: retention cannot be
+        # verified, so the candidate passes through unverified (ranked
+        # by spike signals) instead of every clip being vetoed.
+        cues = [Cue(0, 10, "[music]"), Cue(10, 20, "[music] [applause]")]
+        score = score_candidate(start=0, end=20, peak_time=10, cues=cues,
+                                volume_multiplier=9.0)
+        self.assertTrue(score.passed)
+        self.assertTrue(score.retention_unverified)
+        self.assertTrue(score.to_dict()["retention_unverified"])
+        self.assertIn("unverified", " ".join(score.reasons))
+        # But a music window inside a transcript that does contain
+        # speech is a real music peak and still vetoes.
+        mixed = cues + hook_story_cues(100)
+        vetoed = score_candidate(start=0, end=20, peak_time=10,
+                                 cues=mixed, volume_multiplier=9.0)
+        self.assertFalse(vetoed.passed)
+        self.assertFalse(vetoed.retention_unverified)
 
 
 class TestProposalPerformance(unittest.TestCase):

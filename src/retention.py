@@ -44,14 +44,28 @@ regardless of volume/chat/tier):
 a complete little story clears it comfortably even with no chat signal; a
 bland or repetitive window does not.
 
+Topic context
+-------------
+Clips must start where the topic/setup begins and end when the topic or
+sentence completes -- not mid-sentence, and not trailing into off-topic
+drift after the payoff. Cues are segmented into sentence/topic units
+(terminal punctuation when present; otherwise discourse markers such as
+"anyway"/"okay so"/"listen", long pauses, production-talk shifts and
+content-word shift), and units are grouped into topic segments. Scoring
+measures context completeness/coherence (setup included, payoff included,
+mid-sentence start/end, drift inside the window), folds it into the
+story component and applies an explicit context penalty; candidate dicts
+carry ``topic_label``, ``context_reason`` and ``context_score``.
+
 Hook-first window refinement
 ----------------------------
-:func:`refine_window` moves a raw spike window onto sentence/cue
-boundaries: start at (or just before) the setup sentence containing or
-preceding the peak, aiming 3-10s before the peak so the viewer gets the
-setup, and end at the sentence end at/after the payoff. Length is clamped
-to 15-45s where the speech allows it, and leading/trailing silence (cue
-gaps over ~1.2s at the edges) is trimmed rather than padded.
+:func:`refine_window` chooses the unit-aligned window around the peak
+with the best topic context: start at the setup/topic boundary so the
+viewer gets the setup, end at the payoff/topic completion, trimming
+trailing off-topic drift even when the spike signal stays high there.
+Length is clamped to 15-45s where the speech allows it, and
+leading/trailing silence (cue gaps over ~1.2s at the edges) is trimmed
+rather than padded.
 
 :func:`propose_transcript_windows` is the transcript-first counterpart to
 loudness detection: it anchors candidate windows on semantically
@@ -178,6 +192,38 @@ _NEGATIVE_MARKERS = (
     "music", "scream", "shout", "noise", "silence", "inaudible",
     "background", "crowd", "singing", "instrumental", "applause",
 )
+
+# Discourse markers that commonly open a new sentence/topic unit.
+# Strong markers ("anyway", "okay so", ...) usually signal a topic
+# change; weak ones ("so", "but", "wait", ...) only count combined with
+# a pause or a content-word shift.
+_STRONG_DISCOURSE = (
+    "anyway", "alright", "all right", "okay so", "so anyway",
+    "now listen", "listen up", "but wait", "wait wait", "moving on",
+    "new topic", "story time", "back to the", "speaking of",
+)
+_WEAK_DISCOURSE = (
+    "okay", "now", "listen", "wait", "so", "but", "well", "right",
+    "actually", "look",
+)
+_CONTINUATION_STARTS = frozenset({
+    "and", "but", "so", "because", "then", "he", "she", "it", "they",
+    "that", "this", "which", "who", "him", "her", "them", "there",
+})
+_DANGLING_ENDS = frozenset({
+    "and", "but", "so", "because", "the", "a", "an", "to", "of", "then",
+    "if", "when", "with", "for", "in", "on",
+})
+_STOPWORDS = frozenset("""
+the a an and or but so if then than that this these those i you he she it
+we they me him her us them my your his its our their mine yours am is are
+was were be been being have has had do does did will would can could
+should may might must shall not no yes yeah okay right well like just
+really very much many more most other some any all each into over under
+again once here there when where why how what which who whom with from
+for about between through during before after above below out off up down
+in on at by of to as
+""".split())
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
 _WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?")
@@ -560,6 +606,18 @@ class RetentionScore:
     # Signals that were unavailable and imputed at the neutral prior
     # (subset of ["chat", "volume"]); empty when both were real.
     missing_signals: List[str] = field(default_factory=list)
+    # Topic-context assessment (additive): what the clip is about, why
+    # its boundaries do/don't give a cold viewer the full topic, and the
+    # 0-100 context completeness/coherence score folded into story.
+    topic_label: str = ""
+    context_reason: str = ""
+    context_score: float = 0.0
+    # True only for the [music]-only-caption fallback: the caption track
+    # contains no speech at all, so retention could not be verified and
+    # the candidate is passed through to be ranked by spike signals,
+    # exactly like having no transcript. A verified pass always has
+    # retention_unverified False, a hook and the minimum length.
+    retention_unverified: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON-safe dict for the queue/UI/coordinator."""
@@ -582,6 +640,10 @@ class RetentionScore:
             "words_per_second": round(float(self.words_per_second), 3),
             "unique_ratio": round(float(self.unique_ratio), 3),
             "missing_signals": list(self.missing_signals),
+            "topic_label": self.topic_label,
+            "context_reason": self.context_reason,
+            "context_score": round(float(self.context_score), 2),
+            "retention_unverified": bool(self.retention_unverified),
         }
 
 
@@ -942,6 +1004,307 @@ def _hook_text(transcript: str, f: _TranscriptFeatures) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Topic-context segmentation and assessment
+# ---------------------------------------------------------------------------
+
+def _content_words(text: str) -> frozenset:
+    """Content words (topic-bearing tokens) of a text/unit."""
+    return frozenset(
+        t for t in _tokens(text)
+        if len(t) > 2 and t not in _STOPWORDS and t not in _FILLER_WORDS)
+
+
+def _unit_content(unit: Any) -> frozenset:
+    content = getattr(unit, "content", None)
+    if content:
+        return content
+    return _content_words(getattr(unit, "text", "") or "")
+
+
+def _discourse_marker(text: str, markers: Sequence[str]) -> str:
+    """Discourse marker opening ``text`` ('' if none)."""
+    lowered = (text or "").strip().lower()
+    for marker in markers:
+        if lowered == marker or lowered.startswith(
+                (marker + " ", marker + ",", marker + "!", marker + ".")):
+            return marker
+    return ""
+
+
+def _overlap_coeff(a: frozenset, b: frozenset) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / min(len(a), len(b))
+
+
+def _topic_boundaries(units: Sequence[Any]) -> Dict[int, str]:
+    """Unit indices that start a new topic segment, with the reason.
+
+    Conservative by design: a story's sentences introduce new words
+    constantly, so content shift alone is not a topic change. A
+    boundary needs an explicit discourse marker ("anyway" ...), a long
+    pause plus shift, a setup/discourse opening after a settled topic,
+    or a shift into/out of production talk.
+    """
+    boundaries: Dict[int, str] = {}
+    for i in range(1, len(units)):
+        prev, unit = units[i - 1], units[i]
+        prev_content = frozenset().union(
+            *[_unit_content(u) for u in units[max(0, i - 2):i]]) \
+            if i else frozenset()
+        next_content = frozenset().union(
+            *[_unit_content(u) for u in units[i:i + 2]])
+        overlap = _overlap_coeff(prev_content, next_content)
+        gap = unit.start - prev.end
+        strong = _discourse_marker(unit.text, _STRONG_DISCOURSE)
+        weak = _discourse_marker(unit.text, _WEAK_DISCOURSE)
+        production_shift = bool(getattr(unit, "production", False)) != \
+            bool(getattr(prev, "production", False))
+        setup_opening = bool(_phrase_hits(
+            unit.text.lower()[:60], _SETUP_MARKERS))
+        prev_duration = prev.end - units[max(0, i - 2)].start
+        if production_shift and len(_tokens(unit.text)) >= 4:
+            boundaries[i] = "production/meta talk shift"
+        elif strong in ("anyway", "alright", "all right", "so anyway",
+                        "moving on", "new topic", "speaking of") \
+                and overlap < 0.4:
+            boundaries[i] = f"discourse marker '{strong}'"
+        elif strong and overlap < 0.08 and prev_duration >= 8.0:
+            boundaries[i] = f"discourse marker '{strong}' with topic shift"
+        elif gap > 2.8 and overlap < 0.15 \
+                and len(next_content) >= 4:
+            boundaries[i] = "long pause with topic shift"
+        elif (weak or setup_opening) and overlap < 0.05 \
+                and prev_duration >= 10.0 and len(next_content) >= 4:
+            boundaries[i] = "new setup after settled topic"
+        elif gap > 1.6 and overlap == 0.0 and prev_duration >= 12.0 \
+                and len(next_content) >= 5 and len(prev_content) >= 5:
+            boundaries[i] = "pause and complete content shift"
+    return boundaries
+
+
+def _topic_label(units: Sequence[Any]) -> str:
+    """Short topic label from the units' most repeated content words."""
+    counts: Counter = Counter()
+    first_seen: Dict[str, int] = {}
+    position = 0
+    for unit in units:
+        content = _unit_content(unit)
+        for token in _tokens(unit.text):
+            if token in content:
+                counts[token] += 1
+                first_seen.setdefault(token, position)
+            position += 1
+    if not counts:
+        return ""
+    ranked = sorted(counts, key=lambda t: (-counts[t], first_seen[t]))
+    # Prefer repeated words; fall back to the first specific words.
+    repeated = [t for t in ranked if counts[t] >= 2]
+    chosen = (repeated or ranked)[:3]
+    return " / ".join(chosen)
+
+
+def _unit_ends_sentence(unit: Any, nxt: Any = None) -> bool:
+    """True when speech actually finishes at this unit's end.
+
+    Terminal punctuation is proof. Without it (unpunctuated
+    auto-captions / Whisper segments), a dangling final word or a
+    continuation opening in the next unit means the sentence is still
+    running; a real pause (>=0.9s) or a strong discourse marker
+    opening the next unit means the thought ended there. Anything
+    else is treated as unfinished: cutting there leaves the speaker
+    mid-sentence, which is exactly the failure this guards against.
+    """
+    text = (getattr(unit, "text", "") or "").strip()
+    if _TERMINAL_RE.search(text):
+        return True
+    tokens = _tokens(text)
+    if tokens and tokens[-1] in _DANGLING_ENDS:
+        return False
+    if nxt is None:
+        # No following speech in the available transcript: no evidence
+        # the sentence continues (context units span +-90s, so this
+        # only happens at the true end of speech).
+        return True
+    gap = float(getattr(nxt, "start", 0.0)) - float(getattr(unit, "end", 0.0))
+    next_text = getattr(nxt, "text", "") or ""
+    if _discourse_marker(next_text, _STRONG_DISCOURSE):
+        return True
+    next_tokens = _tokens(next_text)
+    if next_tokens and next_tokens[0] in _CONTINUATION_STARTS \
+            and gap < 1.2:
+        return False
+    if gap >= 0.9:
+        return True
+    return bool(getattr(unit, "complete", False))
+
+
+def _unit_starts_sentence(unit: Any, prev: Any = None) -> bool:
+    """True when this unit opens a sentence rather than continuing one."""
+    if prev is None:
+        return True
+    if _unit_ends_sentence(prev, unit):
+        return True
+    tokens = _tokens(getattr(unit, "text", "") or "")
+    if tokens and tokens[0] in _CONTINUATION_STARTS:
+        return False
+    return bool(_discourse_marker(getattr(unit, "text", "") or "",
+                                  _STRONG_DISCOURSE + _WEAK_DISCOURSE))
+
+
+@dataclass
+class _ContextAssessment:
+    score: float = 0.0
+    penalty: float = 0.0
+    topic_label: str = ""
+    reason: str = ""
+    mid_sentence_start: bool = False
+    mid_sentence_end: bool = False
+    incomplete_start: bool = False   # first unit continues a sentence
+    incomplete_end: bool = False     # last unit never finishes
+    missing_setup: bool = False
+    missing_payoff: bool = False
+    drift_ratio: float = 0.0
+    starts_at_topic: bool = False
+    ends_at_topic: bool = False
+
+
+def _context_assessment(units: Sequence[Any], start: float, end: float,
+                        boundaries: Optional[Dict[int, str]] = None,
+                        label: bool = True
+                        ) -> _ContextAssessment:
+    """Context completeness/coherence of [start, end] over topic units.
+
+    ``units`` should include speech around the window, not just inside
+    it, so missing setup/payoff and drift can be judged against the
+    neighbouring topic.
+    """
+    result = _ContextAssessment()
+    inside_idx = [i for i, u in enumerate(units)
+                  if u.end > start + 0.05 and u.start < end - 0.05]
+    if not inside_idx:
+        result.reason = "No speech units inside the window"
+        return result
+    if boundaries is None:
+        boundaries = _topic_boundaries(units)
+    first_idx, last_idx = inside_idx[0], inside_idx[-1]
+    first, last = units[first_idx], units[last_idx]
+    inside = [units[i] for i in inside_idx]
+    duration = max(0.1, end - start)
+    result.topic_label = _topic_label(inside) if label else ""
+
+    result.mid_sentence_start = start > first.start + 0.35
+    result.mid_sentence_end = end < last.end - 0.35
+    result.starts_at_topic = first_idx == 0 or first_idx in boundaries
+    result.ends_at_topic = last_idx == len(units) - 1 \
+        or (last_idx + 1) in boundaries
+
+    first_tokens = _tokens(first.text)
+    last_tokens = _tokens(last.text)
+    first_is_setup = bool(
+        _discourse_marker(first.text, _STRONG_DISCOURSE + _WEAK_DISCOURSE)
+        or _phrase_hits(first.text.lower()[:80],
+                        _SETUP_MARKERS + _HOOK_PHRASES))
+    prev = units[first_idx - 1] if first_idx > 0 else None
+    if prev is not None and not result.starts_at_topic \
+            and not result.mid_sentence_start and not first_is_setup:
+        continuation = bool(first_tokens) and \
+            first_tokens[0] in _CONTINUATION_STARTS
+        prev_setup = bool(_phrase_hits(prev.text.lower(),
+                                       _SETUP_MARKERS))
+        if continuation or prev_setup or (
+                first.start - prev.end < 1.2
+                and _overlap_coeff(_unit_content(prev),
+                                   _unit_content(first)) > 0.1):
+            result.missing_setup = True
+
+    nxt = units[last_idx + 1] if last_idx + 1 < len(units) else None
+    # Sentence completion at the edges, judged on punctuation, dangling
+    # words, continuation openings and pauses -- not just on whether
+    # the window happens to align with a unit edge. A window can end
+    # exactly on a unit boundary and still cut the speaker off.
+    result.incomplete_end = result.mid_sentence_end or \
+        not _unit_ends_sentence(last, nxt)
+    result.incomplete_start = result.mid_sentence_start or \
+        not _unit_starts_sentence(first, prev)
+    if nxt is not None and not result.ends_at_topic \
+            and not result.mid_sentence_end:
+        next_tokens = _tokens(nxt.text)
+        continuation = bool(next_tokens) and \
+            next_tokens[0] in _CONTINUATION_STARTS
+        payoff_next = bool(_phrase_hits(nxt.text.lower()[:80],
+                                        _PAYOFF_MARKERS))
+        dangling = bool(last_tokens) and \
+            last_tokens[-1] in _DANGLING_ENDS
+        if continuation or payoff_next or dangling:
+            result.missing_payoff = True
+
+    drift_start = None
+    for i in inside_idx[1:]:
+        if i in boundaries and units[i].start < end - 0.35:
+            drift_start = units[i].start
+            break
+    if drift_start is not None:
+        result.drift_ratio = max(0.0, (end - drift_start) / duration)
+
+    # Coherence: shared content between adjacent units (small credit;
+    # stories legitimately introduce new words each sentence).
+    coherence = 0.0
+    if len(inside) > 1:
+        coherence = sum(
+            _overlap_coeff(_unit_content(a), _unit_content(b))
+            for a, b in zip(inside, inside[1:])) / (len(inside) - 1)
+
+    score = 52.0
+    # Unfinished edges are the worst context failure (the speaker is
+    # cut off mid-thought), so they outweigh shape/duration credits.
+    score += 14.0 if not result.incomplete_start else -26.0
+    score += 14.0 if not result.incomplete_end else -36.0
+    score += 8.0 if result.starts_at_topic or first_is_setup else 0.0
+    score += 8.0 if result.ends_at_topic else 0.0
+    score -= 14.0 if result.missing_setup else 0.0
+    score -= 12.0 if result.missing_payoff else 0.0
+    if result.drift_ratio > 0.12:
+        score -= min(30.0, 45.0 * result.drift_ratio)
+    score += min(6.0, 12.0 * coherence)
+    result.score = _clamp(score)
+
+    penalty = 0.0
+    penalty += 12.0 if result.incomplete_start else 0.0
+    penalty += 18.0 if result.incomplete_end else 0.0
+    penalty += 4.0 if result.missing_setup else 0.0
+    penalty += 4.0 if result.missing_payoff else 0.0
+    if result.drift_ratio > 0.12:
+        penalty += min(10.0, 20.0 * result.drift_ratio)
+    result.penalty = penalty
+
+    notes: List[str] = []
+    if result.incomplete_start:
+        notes.append("starts mid-sentence, before the setup completes")
+    elif result.starts_at_topic:
+        notes.append("starts at the topic/setup boundary")
+    elif first_is_setup:
+        notes.append("starts with the setup")
+    if result.missing_setup:
+        notes.append("preceding setup context is cut off")
+    if result.incomplete_end:
+        notes.append("ends mid-sentence, before the speaker finishes")
+    elif result.ends_at_topic and result.drift_ratio <= 0.12:
+        notes.append("ends when the topic completes")
+    if result.missing_payoff:
+        notes.append("cuts before the payoff/continuation")
+    if result.drift_ratio > 0.12:
+        notes.append(
+            f"trailing off-topic drift fills "
+            f"{result.drift_ratio:.0%} of the clip")
+    if not notes:
+        notes.append("complete sentence/topic units throughout")
+    topic = f"Topic: {result.topic_label}. " if result.topic_label else ""
+    result.reason = topic + "; ".join(notes) + "."
+    return result
+
+
+# ---------------------------------------------------------------------------
 # score_candidate
 # ---------------------------------------------------------------------------
 
@@ -967,6 +1330,23 @@ def score_candidate(*, start: float, end: float, peak_time: float,
     duration = max(0.0, end - start)
     threshold = float(threshold)
     prepared = prepare_cues(cues)
+    if prepared.cues and not prepared.has_speech:
+        # [music]-only caption track: no speech was transcribed anywhere,
+        # so retention cannot be verified. Vetoing every candidate would
+        # punish a caption-track limitation; instead pass through as
+        # unverified (like having no transcript) to be ranked by the
+        # chat/volume signals. A music window inside a transcript that
+        # does contain speech still vetoes below.
+        missing = [name for name, mult in
+                   (("chat", chat_multiplier), ("volume", volume_multiplier))
+                   if mult is None]
+        note = ("Captions contain only non-speech markers like [music] "
+                "— speech and hook quality are unverified, so this "
+                "candidate is ranked by chat/volume signals only")
+        return RetentionScore(
+            total=round(threshold, 2), passed=True, threshold=threshold,
+            reasons=[note], missing_signals=missing,
+            context_reason=note + ".", retention_unverified=True)
     original_window = prepared.overlapping(start, end)
     window_cues = [_clip_cue_to_window(c, start, end)
                    for c in original_window]
@@ -994,6 +1374,16 @@ def score_candidate(*, start: float, end: float, peak_time: float,
     speech = _speech_score(word_count, wps, negative_marker_ratio)
     story, starts_boundary, ends_complete = _story_score(
         transcript, window_cues, prepared, start, end, f)
+    # Topic context: does the window start at the setup, end at the
+    # payoff/topic completion, and stay on one topic? Judged against
+    # units around the window, folded into story, with an explicit
+    # penalty so mid-sentence cuts and trailing drift cannot hide
+    # behind a loud/chatty spike.
+    context_units = prepared.sentences_overlapping(start - 90.0,
+                                                   end + 90.0)
+    context = _context_assessment(context_units, start, end)
+    if word_count:
+        story = _clamp(0.55 * story + 0.45 * context.score)
     chat = _chat_score(chat_multiplier, sample_messages)
     volume = _volume_score(volume_multiplier)
 
@@ -1013,6 +1403,7 @@ def score_candidate(*, start: float, end: float, peak_time: float,
     total = sum(components[name] * weight
                 for name, weight in _WEIGHTS.items()) / sum(_WEIGHTS.values())
     total += _TIER_BONUS.get(int(tier), 0.0)
+    total -= context.penalty
     total = _clamp(total)
 
     reasons: List[str] = []
@@ -1094,6 +1485,8 @@ def score_candidate(*, start: float, end: float, peak_time: float,
     if starts_boundary and ends_complete and word_count >= _MIN_WORDS:
         reasons.append("Starts and ends on sentence boundaries — "
                        "a complete little story")
+    if word_count >= _MIN_WORDS and context.score >= 75.0:
+        reasons.append(f"Topic context complete — {context.reason}")
     if chat_multiplier is not None and chat >= 50.0:
         reasons.append(f"Chat spike corroborates it (x{float(chat_multiplier):.1f})")
     if volume_multiplier is not None and volume >= 50.0:
@@ -1112,6 +1505,19 @@ def score_candidate(*, start: float, end: float, peak_time: float,
             rejection.append("Starts mid-sentence — no setup for a cold viewer")
         if word_count >= _MIN_WORDS and not ends_complete:
             rejection.append("Ends mid-sentence — no payoff before the cut")
+        if context.missing_setup:
+            rejection.append(
+                "Setup context is cut off — the topic starts before "
+                "the clip does")
+        if context.missing_payoff:
+            rejection.append(
+                "Cuts before the payoff — the topic continues after "
+                "the clip ends")
+        if context.drift_ratio > 0.12:
+            rejection.append(
+                f"Trailing off-topic drift fills "
+                f"{context.drift_ratio:.0%} of the clip after the "
+                f"topic completes")
         if not rejection or (veto_cap is None and total < threshold):
             rejection.append(
                 f"Retention score {total:.0f} is below the "
@@ -1141,6 +1547,10 @@ def score_candidate(*, start: float, end: float, peak_time: float,
         words_per_second=round(wps, 3),
         unique_ratio=round(f.unique_ratio, 3),
         missing_signals=missing_signals,
+        topic_label=context.topic_label,
+        context_reason=context.reason,
+        context_score=round(context.score, 2),
+        retention_unverified=False,
     )
 
 
@@ -1150,52 +1560,272 @@ def score_candidate(*, start: float, end: float, peak_time: float,
 
 @dataclass
 class _Sentence:
+    """A sentence/topic unit: the smallest boundary a clip should cut on."""
+
     start: float
     end: float
     text: str
+    complete: bool = False        # ended on terminal punctuation
+    boundary_reason: str = ""     # why this unit starts a new unit
+    content: frozenset = frozenset()
+    production: bool = False
+
+
+def _split_discourse_piece(text: str) -> List[str]:
+    """Split an unpunctuated piece before a strong discourse marker."""
+    words = text.split()
+    if len(words) < 8:
+        return [text]
+    lowered = [w.strip(",.!?").lower() for w in words]
+    for i in range(4, len(words) - 2):
+        two = " ".join(lowered[i:i + 2])
+        if two in _STRONG_DISCOURSE or lowered[i] in (
+                "anyway", "alright", "moving"):
+            return [" ".join(words[:i])] + \
+                _split_discourse_piece(" ".join(words[i:]))
+    return [text]
 
 
 def _sentences(cues: Sequence[Any]) -> List[_Sentence]:
-    """Sentence units from cues; multi-sentence cues split by word share,
-    fragments across cues merged until terminal punctuation."""
-    units: List[_Sentence] = []
-    pending: Optional[_Sentence] = None
+    """Sentence/topic units from cues.
+
+    Multi-sentence cues split by word share. Fragments across cues merge
+    until terminal punctuation -- or, for unpunctuated auto-captions,
+    until a discourse marker ("anyway", "okay so", "listen", ...), a
+    long pause, a production-talk shift, a content-word shift after a
+    substantive unit, or a length cap. The cap matters: previously an
+    unpunctuated transcript merged into one giant "sentence" spanning
+    the whole VOD, so no boundary existed anywhere near the peak.
+    """
+    # Flatten cues to timed pieces first.
+    pieces: List[Tuple[float, float, str, bool]] = []
     for cue in cues:
         spoken = _spoken_text(_cue_text(cue))
         if not spoken:
             continue
         c_start, c_end = _cue_start(cue), _cue_end(cue)
-        pieces = [p.strip() for p in _SENTENCE_SPLIT_RE.findall(spoken)
-                  if p.strip()]
-        total_words = max(1, sum(len(p.split()) for p in pieces))
+        raw_pieces = [p.strip() for p in _SENTENCE_SPLIT_RE.findall(spoken)
+                      if p.strip()]
+        expanded: List[str] = []
+        for piece in raw_pieces:
+            if _TERMINAL_RE.search(piece):
+                expanded.append(piece)
+            else:
+                for sub in _split_discourse_piece(piece):
+                    words = sub.split()
+                    # Cap run-on unpunctuated pieces (~24 words each) so
+                    # a single huge cue still yields usable boundaries.
+                    while len(words) > 28:
+                        expanded.append(" ".join(words[:24]))
+                        words = words[24:]
+                    if words:
+                        expanded.append(" ".join(words))
+        total_words = max(1, sum(len(p.split()) for p in expanded))
         cursor = c_start
-        for piece in pieces:
+        for piece in expanded:
             share = len(piece.split()) / total_words
             piece_end = cursor + share * (c_end - c_start)
-            if pending is not None and cursor - pending.end <= _SILENCE_GAP:
-                pending.end = piece_end
-                pending.text = (pending.text + " " + piece).strip()
-                unit = pending
-            else:
-                if pending is not None:
-                    units.append(pending)
-                unit = _Sentence(cursor, piece_end, piece)
-            if _TERMINAL_RE.search(piece):
-                units.append(unit)
-                pending = None
-            else:
-                pending = unit
+            pieces.append((cursor, piece_end, piece,
+                           bool(_TERMINAL_RE.search(piece))))
             cursor = piece_end
+    pieces.sort(key=lambda p: (p[0], p[1]))
+
+    units: List[_Sentence] = []
+    pending: Optional[_Sentence] = None
+    pending_reason = "start of speech"
+
+    def _close(unit: _Sentence) -> None:
+        unit.content = _content_words(unit.text)
+        unit.production = bool(_phrase_occurrences(
+            unit.text.lower(), _PRODUCTION_PHRASES))
+        units.append(unit)
+
+    for p_start, p_end, piece, terminal in pieces:
+        if pending is not None:
+            gap = p_start - pending.end
+            pending_words = len(_tokens(pending.text))
+            piece_words = len(_tokens(piece))
+            reason = ""
+            if gap > 1.6:
+                reason = "long pause"
+            elif _discourse_marker(piece, _STRONG_DISCOURSE) \
+                    and pending_words >= 4:
+                reason = "discourse marker"
+            elif pending_words >= 4 and piece_words >= 3 and bool(
+                    _phrase_occurrences(piece.lower(),
+                                        _PRODUCTION_PHRASES)) != bool(
+                    _phrase_occurrences(pending.text.lower(),
+                                        _PRODUCTION_PHRASES)):
+                reason = "production-talk shift"
+            elif pending_words >= 26 or pending.end - pending.start >= 11.0:
+                reason = "unit length cap"
+            elif pending_words >= 14 and piece_words >= 4 \
+                    and not (_content_words(pending.text)
+                             & _content_words(piece)) \
+                    and (gap > 0.7 or pending.end - pending.start >= 7.0):
+                reason = "content-word shift"
+            elif pending_words >= 10 and piece_words >= 4 and bool(
+                    _phrase_hits(piece.lower()[:60], _SETUP_MARKERS)) \
+                    and _overlap_coeff(_content_words(pending.text),
+                                       _content_words(piece)) < 0.1:
+                reason = "new setup"
+            if reason:
+                _close(pending)
+                pending = None
+                pending_reason = reason
+        if pending is None:
+            pending = _Sentence(p_start, p_end, piece,
+                                boundary_reason=pending_reason)
+            pending_reason = ""
+        else:
+            pending.end = p_end
+            pending.text = (pending.text + " " + piece).strip()
+        if terminal:
+            pending.complete = True
+            _close(pending)
+            pending = None
+            pending_reason = "sentence boundary"
     if pending is not None:
-        units.append(pending)
+        _close(pending)
     units.sort(key=lambda s: (s.start, s.end))
     return units
+
+
+def _choose_topic_window(
+        units: Sequence[Any], peak: float, min_seconds: float,
+        max_seconds: float
+) -> Optional[Tuple[float, float, str, str]]:
+    """Best unit-aligned window around the peak by topic context.
+
+    Candidate (start unit, end unit) pairs around the peak's topic
+    segment are scored on context completeness, setup/payoff inclusion,
+    segment containment (trailing off-topic drift is penalised even if
+    it would lengthen the clip), production talk, and lead/tail shape.
+    Returns None when no pair can contain the peak (caller falls back
+    to peak anchoring).
+    """
+    if not units:
+        return None
+    peak_idx = next((i for i, u in enumerate(units) if u.end >= peak),
+                    None)
+    if peak_idx is None or units[peak_idx].start > peak + 20.0:
+        return None
+    if units[peak_idx].start > peak and peak_idx == 0:
+        return None  # speech only starts after the peak
+    boundaries = _topic_boundaries(units)
+    seg_start = max([i for i in boundaries if i <= peak_idx], default=0)
+    seg_end = min([i for i in boundaries if i > peak_idx],
+                  default=len(units))  # exclusive
+    peak_content = _unit_content(units[peak_idx])
+    # Per-unit interest flags, computed once for all candidate pairs.
+    unit_hook = [len(_phrase_hits(u.text.lower(), _HOOK_PHRASES))
+                 for u in units]
+    unit_setup = [bool(_phrase_hits(u.text.lower(), _SETUP_MARKERS))
+                  for u in units]
+    unit_payoff = [bool(_phrase_hits(u.text.lower(), _PAYOFF_MARKERS))
+                   for u in units]
+
+    best: Optional[Tuple[float, int, int]] = None
+    i_lo = max(0, seg_start - 2, peak_idx - 5)
+    j_hi = min(len(units) - 1, seg_end + 1, peak_idx + 6)
+    for i in range(i_lo, peak_idx + 1):
+        if units[i].start > peak:
+            continue
+        if peak - units[i].start > 30.0 and i < peak_idx:
+            continue
+        for j in range(peak_idx, j_hi + 1):
+            if units[j].end < peak:
+                continue
+            if units[j].end - peak > 40.0 and j > peak_idx:
+                continue
+            start, end = units[i].start, units[j].end
+            duration = end - start
+            if duration > max_seconds:
+                continue
+            ctx = _context_assessment(units, start, end,
+                                      boundaries=boundaries, label=False)
+            score = 0.6 * ctx.score - ctx.penalty
+            score += min(12.0, 4.0 * sum(unit_hook[i:j + 1]))
+            score += 6.0 if any(unit_payoff[i:j + 1]) else 0.0
+            score += 6.0 if any(unit_setup[i:j + 1]) else 0.0
+            # Shape: enough setup before the peak, payoff after it,
+            # total length in the comfortable middle of the range.
+            lead, tail = peak - start, end - peak
+            if lead < 3.0:
+                score -= (3.0 - lead) * 4.0
+            elif lead > 15.0:
+                score -= (lead - 15.0) * 1.5
+            if tail < 3.0:
+                score -= (3.0 - tail) * 4.0
+            elif tail > 20.0:
+                score -= (tail - 20.0) * 1.0
+            score -= abs(duration - 26.0) * 0.35
+            if duration < min_seconds:
+                score -= (min_seconds - duration) * 8.0
+            # Topic-segment containment: start where the topic starts,
+            # end where it completes; units outside are drift.
+            if i == seg_start:
+                score += 7.0
+            if j == seg_end - 1:
+                score += 7.0
+            score -= 14.0 * max(0, seg_start - i)
+            score -= 14.0 * max(0, j - (seg_end - 1))
+            score -= 10.0 * sum(
+                1 for u in units[i:j + 1]
+                if getattr(u, "production", False))
+            # Sentence completion at the edges dominates shape credits:
+            # never prefer a tidier-length window that cuts the speaker
+            # off over one that lets the sentence finish.
+            nxt_unit = units[j + 1] if j + 1 < len(units) else None
+            prev_unit = units[i - 1] if i > 0 else None
+            score += 10.0 if _unit_ends_sentence(units[j], nxt_unit) \
+                else -45.0
+            score += 6.0 if _unit_starts_sentence(units[i], prev_unit) \
+                else -30.0
+            # Trailing units after an in-clip payoff that share nothing
+            # with the peak topic read as drift even without a formal
+            # topic boundary.
+            for k in range(i, j):
+                if unit_payoff[k] \
+                        or set(_tokens(units[k].text)) & _LAUGHTER_WORDS:
+                    score -= 5.0 * sum(
+                        1 for u in units[k + 1:j + 1]
+                        if not (_unit_content(u) & peak_content))
+                    break
+            if best is None or score > best[0]:
+                best = (score, i, j)
+    if best is None:
+        return None
+    _score, i, j = best
+    start, end = units[i].start, units[j].end
+    if i == seg_start and i > 0:
+        start_reason = ("Started at the topic/setup boundary "
+                        f"({peak - start:.0f}s before the peak)")
+    elif _discourse_marker(units[i].text,
+                           _STRONG_DISCOURSE + _WEAK_DISCOURSE) or \
+            _phrase_hits(units[i].text.lower()[:80], _SETUP_MARKERS):
+        start_reason = ("Started at the setup sentence "
+                        f"({peak - start:.0f}s before the peak)")
+    else:
+        start_reason = ("Started at a complete sentence boundary "
+                        f"({peak - start:.0f}s before the peak) so the "
+                        "setup is included")
+    if j + 1 < len(units) and (j + 1) in boundaries:
+        end_reason = ("Ended when the topic completes, before "
+                      f"off-topic drift ({boundaries[j + 1]})")
+    elif _phrase_hits(units[j].text.lower(), _PAYOFF_MARKERS):
+        end_reason = "Ended at the payoff sentence end"
+    else:
+        end_reason = "Ended at a complete sentence/topic boundary"
+    return start, end, start_reason, end_reason
 
 
 def refine_window(start: float, end: float, peak_time: float,
                   cues: Any, *, duration: Optional[float] = None,
                   min_seconds: float = 15.0,
-                  max_seconds: float = 45.0) -> Tuple[float, float, Dict[str, Any]]:
+                  max_seconds: float = 45.0,
+                  hard_max_seconds: float = 120.0
+                  ) -> Tuple[float, float, Dict[str, Any]]:
     """Refine a raw spike window into a hook-first clip window.
 
     Start moves to the sentence/cue boundary at or before the setup
@@ -1215,11 +1845,13 @@ def refine_window(start: float, end: float, peak_time: float,
     ``original_start``, ``original_end``, ``refined_start``,
     ``refined_end``, ``start_reason``, ``end_reason``,
     ``trimmed_leading_silence``, ``trimmed_trailing_silence`` and
-    ``contains_peak``.
+    ``contains_peak``, ``topic_label``, ``context_reason`` and
+    ``context_score``.
     """
     original_start, original_end = float(start), float(end)
     peak = float(peak_time)
     max_seconds = max(1.0, float(max_seconds))
+    hard_max_seconds = max(max_seconds, float(hard_max_seconds))
     min_seconds = max(0.0, min(float(min_seconds), max_seconds))
     lo_bound = 0.0
     hi_bound = float(duration) if duration is not None else None
@@ -1271,12 +1903,37 @@ def refine_window(start: float, end: float, peak_time: float,
             containing.end - containing.start > max_seconds * 1.5
             or containing.start < peak - max_seconds
             or containing.end > peak + max_seconds)
+        chosen = None if giant else _choose_topic_window(
+            sentences, peak, min_seconds, max_seconds)
         if giant:
             new_start, new_end = _peak_anchored("unpunctuated")
             start_reason = ("Unpunctuated/long sentence around the peak; "
                             "started at a cue boundary before the peak")
             end_reason = ("Unpunctuated/long sentence around the peak; "
                           "ended at a cue boundary after the peak")
+        elif chosen is not None:
+            # Topic-context window: setup boundary to topic completion,
+            # trailing drift trimmed regardless of spike height there.
+            new_start, new_end, start_reason, end_reason = chosen
+            if new_end - peak < 5.0:
+                # Peak landed in/near a pause and the topic window ended
+                # before the payoff sentence that follows it (chat often
+                # spikes just before the line lands). Extend through the
+                # first complete sentence starting shortly after the
+                # window, plus a short follow-on, within max length.
+                following = [s for s in sentences
+                             if s.start >= new_end - 0.05
+                             and s.start - new_end <= 8.0]
+                if following and following[0].end - new_start <= max_seconds:
+                    new_end = following[0].end
+                    end_reason = ("Extended end through the payoff sentence "
+                                  "after the peak pause")
+                    nxt = [s for s in sentences
+                           if s.start >= new_end - 0.05
+                           and s.start - new_end <= 2.0]
+                    if nxt and nxt[0].end - new_end <= 6.0 and \
+                            nxt[0].end - new_start <= max_seconds:
+                        new_end = nxt[0].end
         else:
             before = [s for s in sentences if s.end <= peak]
             setup = containing or (before[-1] if before else None)
@@ -1349,9 +2006,15 @@ def refine_window(start: float, end: float, peak_time: float,
                         end_reason = ("Extended end through the reaction "
                                       "sentence after the payoff")
 
-        # --- Length: grow to min_seconds with real speech first. ---
-        if new_end - new_start < min_seconds:
-            for sentence in sentences:
+        # --- Length: grow to min_seconds with same-topic speech. ---
+        # A topic-chosen window already weighed length against drift;
+        # growing it here would re-add the drift it trimmed. The
+        # fallback path grows only within the topic segment.
+        topic_bounds = _topic_boundaries(sentences)
+        if chosen is None and new_end - new_start < min_seconds:
+            for idx, sentence in enumerate(sentences):
+                if idx in topic_bounds and sentence.start >= new_end - 0.05:
+                    break  # next speech is a new topic: do not drift
                 if sentence.start >= new_end - 0.05 \
                         and sentence.end - new_start <= max_seconds \
                         and sentence.start - new_end <= 4.0:
@@ -1360,9 +2023,12 @@ def refine_window(start: float, end: float, peak_time: float,
                                   f"to reach a {min_seconds:.0f}s minimum")
                     if new_end - new_start >= min_seconds:
                         break
-        if new_end - new_start < min_seconds:
-            earlier = [s for s in sentences if s.end <= new_start + 0.05]
-            for sentence in reversed(earlier):
+        if chosen is None and new_end - new_start < min_seconds:
+            earlier = [(idx, s) for idx, s in enumerate(sentences)
+                       if s.end <= new_start + 0.05]
+            for idx, sentence in reversed(earlier):
+                if (idx + 1) in topic_bounds:
+                    break  # earlier speech is the previous topic
                 if new_end - sentence.start <= max_seconds \
                         and new_start - sentence.end <= 4.0 \
                         and sentence.start <= peak:
@@ -1372,8 +2038,17 @@ def refine_window(start: float, end: float, peak_time: float,
                     if new_end - new_start >= min_seconds:
                         break
         if new_end - new_start < min_seconds:
-            new_end = new_start + min_seconds
-            end_reason = f"Padded end to the {min_seconds:.0f}s minimum"
+            # Pad into silence only, never into the next topic's speech.
+            next_speech = next(
+                (s.start for s in sentences if s.start >= new_end - 0.05),
+                None)
+            pad_end = new_start + min_seconds
+            if next_speech is not None:
+                pad_end = min(pad_end, next_speech)
+            if pad_end > new_end:
+                new_end = pad_end
+                end_reason = (f"Padded end into silence to the "
+                              f"{min_seconds:.0f}s minimum")
 
         # --- Length: shrink to max_seconds on boundaries, keeping peak. ---
         if new_end - new_start > max_seconds:
@@ -1415,6 +2090,91 @@ def refine_window(start: float, end: float, peak_time: float,
                     and last_speech + 0.3 >= peak:
                 new_end = last_speech + 0.3
                 end_reason = "Trimmed trailing silence after the last speech"
+
+        # --- Sentence completion at the edges (standing quality rule).
+        # A clip must not cut while the speaker is still talking: if
+        # the window ends inside a unit, or on a unit whose sentence
+        # never finishes (no terminal punctuation, dangling word,
+        # continuation next, no pause), extend through the following
+        # units until one actually completes -- past the soft
+        # max_seconds if needed, up to the hard 2-minute cap. If
+        # completion is unreachable within the cap, trim back to the
+        # last complete sentence end instead of cutting mid-thought.
+        # The start gets the mirror treatment.
+        def _inside_idx() -> List[int]:
+            return [i for i, u in enumerate(sentences)
+                    if u.end > new_start + 0.05
+                    and u.start < new_end - 0.05]
+
+        idxs = _inside_idx()
+        if idxs:
+            last_idx = idxs[-1]
+            nxt = sentences[last_idx + 1] \
+                if last_idx + 1 < len(sentences) else None
+            ends_clean = new_end >= sentences[last_idx].end - 0.35 \
+                and _unit_ends_sentence(sentences[last_idx], nxt)
+            if not ends_clean:
+                extended_end = None
+                for k in range(last_idx, len(sentences)):
+                    unit = sentences[k]
+                    after = sentences[k + 1] \
+                        if k + 1 < len(sentences) else None
+                    if unit.end - new_start > hard_max_seconds:
+                        break
+                    if hi_bound is not None and unit.end > hi_bound:
+                        break
+                    if _unit_ends_sentence(unit, after):
+                        extended_end = unit.end
+                        break
+                if extended_end is not None \
+                        and extended_end > new_end - 0.35:
+                    # Small tail into the following pause so the last
+                    # word is not clipped by the cut itself.
+                    after_end = next(
+                        (u.start for u in sentences
+                         if u.start >= extended_end - 0.05), None)
+                    tail = 0.3
+                    if after_end is not None:
+                        tail = min(tail, max(
+                            0.0, (after_end - extended_end) / 2.0))
+                    new_end = extended_end + tail
+                    end_reason = ("Extended end to sentence completion "
+                                  "so the speaker finishes")
+                else:
+                    # Completion unreachable within the cap: end on the
+                    # last complete sentence inside the window instead.
+                    complete_ends = [
+                        sentences[k].end for k in idxs
+                        if sentences[k].end >= peak + 1.0
+                        and _unit_ends_sentence(
+                            sentences[k],
+                            sentences[k + 1]
+                            if k + 1 < len(sentences) else None)]
+                    if complete_ends and max(complete_ends) < new_end:
+                        new_end = max(complete_ends) + 0.3
+                        end_reason = ("Trimmed end back to the last "
+                                      "complete sentence")
+        idxs = _inside_idx()
+        if idxs:
+            first_idx = idxs[0]
+            prev = sentences[first_idx - 1] if first_idx > 0 else None
+            starts_clean = new_start <= sentences[first_idx].start + 0.35 \
+                and _unit_starts_sentence(sentences[first_idx], prev)
+            if not starts_clean:
+                extended_start = None
+                for k in range(first_idx, -1, -1):
+                    unit = sentences[k]
+                    before = sentences[k - 1] if k > 0 else None
+                    if new_end - unit.start > hard_max_seconds:
+                        break
+                    if _unit_starts_sentence(unit, before):
+                        extended_start = unit.start
+                        break
+                if extended_start is not None \
+                        and extended_start < new_start + 0.35:
+                    new_start = max(lo_bound, extended_start - 0.15)
+                    start_reason = ("Extended start back to the sentence "
+                                    "beginning so the setup is complete")
     else:
         # No speech near the peak: clamp length around the peak.
         length = min(max(new_end - new_start, min_seconds), max_seconds)
@@ -1438,23 +2198,41 @@ def refine_window(start: float, end: float, peak_time: float,
             new_start = max(lo_bound, new_end - length)
         start_reason = "Re-anchored the window on the peak"
         end_reason = "Re-anchored the window on the peak"
-    if new_end - new_start > max_seconds:
+    if new_end - new_start > hard_max_seconds:
+        # Only the hard cap may override sentence completion.
         new_start = max(lo_bound, min(new_start, peak))
-        new_end = new_start + max_seconds
+        new_end = new_start + hard_max_seconds
         if new_end < peak:
             new_end = peak
-            new_start = max(lo_bound, new_end - max_seconds)
+            new_start = max(lo_bound, new_end - hard_max_seconds)
         if hi_bound is not None:
             new_end = min(new_end, hi_bound)
     # Minimum length where the VOD bounds allow it (silence trimming or
-    # the duration bound may have shrunk the window below it).
+    # the duration bound may have shrunk the window below it). Pad into
+    # silence/bounds only: padding into neighbouring speech would undo
+    # the topic-boundary trim, and a clean topic that completes before
+    # the minimum is left short for scoring to judge.
     if new_end - new_start < min_seconds:
-        new_end = new_start + min_seconds
-        if hi_bound is not None and new_end > hi_bound:
-            new_end = hi_bound
-            new_start = max(lo_bound, new_end - min_seconds)
-        if new_start > peak:  # shifting back must not lose the peak
-            new_start = peak
+        next_speech = next(
+            (s.start for s in sentences if s.start >= new_end - 0.05),
+            None)
+        prev_speech_end = None
+        for sentence in sentences:
+            if sentence.end <= new_start + 0.05:
+                prev_speech_end = sentence.end
+        pad_end = new_start + min_seconds
+        if next_speech is not None and sentences:
+            pad_end = min(pad_end, next_speech)
+        if hi_bound is not None:
+            pad_end = min(pad_end, hi_bound)
+        new_end = max(new_end, pad_end)
+        if new_end - new_start < min_seconds:
+            pad_start = new_end - min_seconds
+            if prev_speech_end is not None and sentences:
+                pad_start = max(pad_start, prev_speech_end)
+            new_start = max(lo_bound, min(new_start, pad_start))
+            if new_start > peak:  # shifting back must not lose the peak
+                new_start = peak
     if new_end <= new_start:
         new_end = new_start + 1.0
         if hi_bound is not None and new_end > hi_bound:
@@ -1478,6 +2256,7 @@ def refine_window(start: float, end: float, peak_time: float,
             trimmed_trailing = max(
                 0.0, original_end - max(new_end, _cue_end(last)))
 
+    final_context = _context_assessment(sentences, new_start, new_end)
     info = {
         "original_start": round(original_start, 3),
         "original_end": round(original_end, 3),
@@ -1488,6 +2267,11 @@ def refine_window(start: float, end: float, peak_time: float,
         "trimmed_leading_silence": round(trimmed_leading, 3),
         "trimmed_trailing_silence": round(trimmed_trailing, 3),
         "contains_peak": bool(new_start <= peak <= new_end),
+        "starts_sentence_complete": not final_context.incomplete_start,
+        "ends_sentence_complete": not final_context.incomplete_end,
+        "topic_label": final_context.topic_label,
+        "context_reason": final_context.reason,
+        "context_score": round(final_context.score, 2),
     }
     return round(new_start, 3), round(new_end, 3), info
 
@@ -1548,8 +2332,9 @@ def propose_transcript_windows(cues: Any, *,
     money/number, conflict/surprise, named person, first-person story)
     anchors a window that is then hook-first refined to 15-45s. Windows
     are returned best-first by internal semantic/retention score and
-    deduped: no two returned windows have peaks within 20s of each other
-    or heavily overlap (IoU >= 0.3). Production-talk cues never anchor a
+    deduped: no two returned windows have peaks within 20s of each other,
+    heavily overlap (IoU >= 0.3), or near-contain each other (overlap
+    >= 50% of the shorter window). Production-talk cues never anchor a
     proposal. Empty (or speech-free) cues return ``[]``.
 
     Performance on long transcripts: cues are deduped/indexed once
@@ -1560,9 +2345,9 @@ def propose_transcript_windows(cues: Any, *,
     nearby cues. A synthetic 2h transcript with an interesting cue every
     3s previously took >2 minutes; it now completes in seconds.
 
-    Each result is ``{"start", "end", "peak_time", "transcript"}`` with
-    times in source-VOD seconds and the deduped spoken transcript of the
-    window.
+    Each result is ``{"start", "end", "peak_time", "transcript",
+    "topic_label", "context_reason", "context_score"}`` with times in
+    source-VOD seconds and the deduped spoken transcript of the window.
     """
     if max_candidates <= 0:
         return []
@@ -1597,15 +2382,20 @@ def propose_transcript_windows(cues: Any, *,
             start=start, end=end, peak_time=peak, cues=prepared, tier=3)
         if scored.word_count < _MIN_WORDS:
             continue
-        # Anchor interest breaks the dilution of a long window.
+        # Anchor interest breaks the dilution of a long window; topic
+        # context ranks complete setup-to-payoff windows above equally
+        # interesting mid-topic fragments.
         rank = scored.total + min(15.0, interest * 0.4) \
-            + 0.25 * scored.semantic
+            + 0.25 * scored.semantic + 0.15 * scored.context_score
         proposals.append((rank, {
             "start": round(start, 3),
             "end": round(end, 3),
             "peak_time": round(peak, 3),
             "transcript": _transcript_of(
                 _window_cues(prepared, start, end)),
+            "topic_label": scored.topic_label,
+            "context_reason": scored.context_reason,
+            "context_score": round(scored.context_score, 2),
         }))
 
     proposals.sort(key=lambda item: (-item[0], item[1]["peak_time"]))
@@ -1620,7 +2410,10 @@ def propose_transcript_windows(cues: Any, *,
                           - max(proposal["start"], kept["start"]))
             union = max(proposal["end"], kept["end"]) \
                 - min(proposal["start"], kept["start"])
-            if union > 0 and overlap / union >= 0.3:
+            shorter = min(proposal["end"] - proposal["start"],
+                          kept["end"] - kept["start"])
+            if (union > 0 and overlap / union >= 0.3) or (
+                    shorter > 0 and overlap / shorter >= 0.5):
                 duplicate = True
                 break
         if not duplicate:
