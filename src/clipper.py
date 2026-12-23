@@ -13,12 +13,13 @@ from .reference_style import hook_title_ass, parse_facecam, split_filter
 
 try:
     from .captions import (
-        DEFAULT_HIGHLIGHT_COLOUR, build_ass, normalise_highlight_colour,
-        slice_cues, write_srt, write_vtt,
+        DEFAULT_HIGHLIGHT_COLOUR, build_ass, ensure_word_timings,
+        normalise_highlight_colour, slice_cues, write_srt, write_vtt,
     )
     from .motion import build_motion_ass, merge_ass, progress_bar_filter, punch_in_filter
 except ImportError:  # captions/motion optional at import time
     build_ass = slice_cues = write_srt = write_vtt = None  # type: ignore
+    ensure_word_timings = None  # type: ignore
     DEFAULT_HIGHLIGHT_COLOUR = "#FFD700"  # type: ignore
     normalise_highlight_colour = lambda v: DEFAULT_HIGHLIGHT_COLOUR  # type: ignore
     build_motion_ass = merge_ass = progress_bar_filter = punch_in_filter = None  # type: ignore
@@ -142,6 +143,8 @@ def build_review_queue(
     streamer: str = "",
     platform: str = "",
     retention_by_id: Dict[str, Dict[str, Any]] | None = None,
+    caption_word_timing_model: str = "base",
+    allow_estimated_caption_timings: bool = True,
 ) -> Path:
     """Cut all detected spike windows into vertical Reels and write clips/queue.json.
 
@@ -159,6 +162,28 @@ def build_review_queue(
     additive fields added later.
     """
     caption_highlight_color = normalise_highlight_colour(caption_highlight_color)
+    # Karaoke sync guard: cues without word timings (platform SRT/VTT)
+    # must get REAL Whisper word timestamps from the source audio --
+    # proportional estimation drifts out of sync (sample v3). Only
+    # cues overlapping a selected window are transcribed; estimation
+    # remains an explicit, queue-reported last resort.
+    timing_report: Dict[str, Any] = {"word_timings_source": "none",
+                                     "estimated_cue_count": 0,
+                                     "warning": None}
+    if caption_cues and caption_highlight and ensure_word_timings is not None:
+        overlapping = [c for c in caption_cues if any(
+            c.end > w.clip_start and c.start < w.clip_end for w in windows)]
+        if overlapping:
+            ensured, timing_report = ensure_word_timings(
+                overlapping, video_path,
+                model_size=caption_word_timing_model,
+                allow_estimated_fallback=allow_estimated_caption_timings)
+            # ensure_word_timings may REPLACE untimed cues with measured
+            # Whisper cues (different count/order): swap the whole
+            # overlapping set, keep non-overlapping cues untouched.
+            overlapping_ids = {id(c) for c in overlapping}
+            caption_cues = ensured + [c for c in caption_cues
+                                      if id(c) not in overlapping_ids]
     output_dir.mkdir(parents=True, exist_ok=True)
     queue: List[Dict[str, Any]] = []
 
@@ -177,7 +202,11 @@ def build_review_queue(
                 ass_docs.append(build_ass(
                     clip_cues, style=caption_style,
                     highlight_words=bool(caption_highlight),
-                    highlight_color=caption_highlight_color))
+                    highlight_color=caption_highlight_color,
+                    # Estimation only when ensure_word_timings already
+                    # reported it as the explicit fallback above.
+                    allow_estimated_timings=bool(
+                        timing_report.get("estimated_cue_count"))))
         if mode == "split":
             # No brand bar (removed 2026-12-23): only the coloured
             # hook/topic title centred just above the panel seam.
@@ -253,6 +282,11 @@ def build_review_queue(
                    if k in fused},
                 "source": fused.get("source", getattr(window, "source", "chat")),
                 "captions_status": captions_status if clip_cues else "none",
+                "caption_word_timings_source": (
+                    timing_report.get("word_timings_source")
+                    if clip_cues else "none"),
+                "caption_timing_warning": (
+                    timing_report.get("warning") if clip_cues else None),
                 "caption_highlight": bool(caption_highlight),
                 "caption_highlight_color": caption_highlight_color,
                 "srt_filename": srt_name,

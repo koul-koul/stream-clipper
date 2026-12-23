@@ -1161,9 +1161,13 @@ function statusTone(status) {
 }
 
 function captionsLabel(clip) {
-  return clip.captions_status === "platform" ? "Platform captions burned in"
+  const base = clip.captions_status === "platform" ? "Platform captions burned in"
     : clip.captions_status === "whisper" ? "Whisper transcription burned in"
     : "No captions available";
+  // Estimated karaoke timings drift out of sync: never hide that.
+  return clip.caption_timing_warning
+    ? `${base} — WARNING: word timings estimated, highlight may be out of sync`
+    : base;
 }
 
 function sampleMessagesFor(clip, spikes) {

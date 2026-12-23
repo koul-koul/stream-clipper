@@ -5,6 +5,7 @@ import tempfile
 import types
 import re
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +14,8 @@ from src.captions import (
     CaptionsUnavailable,
     Cue,
     build_ass,
+    cues_missing_word_timings,
+    ensure_word_timings,
     highlight_colour_to_ass,
     normalise_highlight_colour,
     escape_ass_text,
@@ -458,6 +461,116 @@ class ClipperKaraokeThreadingTests(unittest.TestCase):
         self.assertFalse(item["caption_highlight"])
         # Invalid colour fell back to yellow in the queue echo too.
         self.assertEqual(item["caption_highlight_color"], "#FFD700")
+
+    def test_untimed_platform_cues_replaced_by_measured_in_queue(self):
+        # Regression: ensure_word_timings replaces untimed cues with
+        # measured Whisper cues (different count); the queue must use
+        # those, report the source, and never estimate silently.
+        import json
+        from src import clipper
+        from src.detect_spikes import SpikeWindow
+        window = SpikeWindow(
+            id="audio-002-10s", peak_time=10.0, clip_start=5.0,
+            clip_end=15.0, peak_rate_per_sec=-10.0,
+            baseline_rate_per_sec=-30.0, multiplier=5.0, message_count=0,
+            sample_messages=[], source="audio")
+        untimed = [Cue(7.0, 9.0, "hello brave world"),
+                   Cue(9.0, 11.0, "second platform line")]
+        measured = [Cue(6.0, 8.0, "hello brave world", words=[
+            (6.0, 6.6, "hello"), (6.6, 7.3, "brave"),
+            (7.3, 8.0, "world")])]
+        report = {"word_timings_source": "whisper",
+                  "estimated_cue_count": 0, "warning": None}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "clips"
+            with mock.patch.object(
+                    clipper, "ensure_word_timings",
+                    return_value=(measured, report)) as ensure, \
+                    mock.patch.object(
+                        clipper, "cut_vertical_reel",
+                        side_effect=lambda video_path, output_path, start,
+                        end, **kw: Path(output_path).write_bytes(b"x")
+                        or Path(output_path)):
+                queue_path = clipper.build_review_queue(
+                    video_path=Path(tmp) / "vid.mp4", windows=[window],
+                    output_dir=out, caption_cues=untimed,
+                    captions_status="platform")
+            ensure.assert_called_once()
+            item = json.loads(Path(queue_path).read_text())[0]
+            ass = (out / "audio-002-10s.ass").read_text()
+        self.assertEqual(item["caption_word_timings_source"], "whisper")
+        self.assertIsNone(item["caption_timing_warning"])
+        self.assertIn("\\k", ass)
+        self.assertNotIn("second platform line", ass)
+
+
+class EnsureWordTimingsTests(unittest.TestCase):
+    """Karaoke sync guard: real Whisper word timings, never silent
+    estimation (sample v3 captions drifted out of sync)."""
+
+    def test_timed_cues_pass_through_as_real(self):
+        cue = Cue(0.0, 2.0, "hello world",
+                  words=[(0.0, 1.0, "hello"), (1.0, 2.0, "world")])
+        cues, report = ensure_word_timings([cue], None)
+        self.assertEqual(report["word_timings_source"], "real")
+        self.assertIsNone(report["warning"])
+        self.assertEqual(cues[0].words, cue.words)
+
+    def test_untimed_cues_get_measured_whisper_words(self):
+        # Platform cue boundaries are ~2s late vs the audio; measured
+        # words must re-anchor the cue to the actual speech.
+        platform = Cue(2.46, 6.40, "I have reason to believe")
+        measured = [Cue(0.44, 1.50, "I have reason to believe", words=[
+            (0.44, 0.74, "I"), (0.74, 0.88, "have"),
+            (0.88, 1.10, "reason"), (1.10, 1.26, "to"),
+            (1.26, 1.50, "believe")])]
+        with mock.patch("src.captions.transcribe_windows",
+                        return_value=measured) as transcribe:
+            cues, report = ensure_word_timings(
+                [platform], "vod.mp4", model_size="base")
+        transcribe.assert_called_once()
+        self.assertEqual(report["word_timings_source"], "whisper")
+        self.assertIsNone(report["warning"])
+        self.assertFalse(cues[0].timings_estimated)
+        self.assertAlmostEqual(cues[0].start, 0.44)
+        self.assertAlmostEqual(cues[0].words[2][0], 0.88)
+        # Input cue not mutated.
+        self.assertEqual(platform.words, [])
+
+    def test_estimation_is_explicit_warned_fallback(self):
+        untimed = Cue(0.0, 2.0, "no timings here")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cues, report = ensure_word_timings([untimed], None)
+        self.assertEqual(report["word_timings_source"], "estimated")
+        self.assertEqual(report["estimated_cue_count"], 1)
+        self.assertIn("ESTIMATED", report["warning"])
+        self.assertTrue(cues[0].timings_estimated)
+        self.assertTrue(any("ESTIMATED" in str(w.message) for w in caught))
+
+    def test_estimation_refused_when_fallback_disabled(self):
+        with self.assertRaises(CaptionsUnavailable):
+            ensure_word_timings([Cue(0.0, 2.0, "no timings")], None,
+                                allow_estimated_fallback=False)
+
+    def test_build_ass_warns_and_can_refuse_estimated(self):
+        untimed = Cue(0.0, 2.0, "no word timings")
+        self.assertEqual(cues_missing_word_timings([untimed]), [untimed])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            build_ass([untimed])
+        self.assertTrue(any("ESTIMATED" in str(w.message) for w in caught))
+        with self.assertRaises(ValueError):
+            build_ass([untimed], allow_estimated_timings=False)
+
+    def test_caption_clears_after_pause(self):
+        cue = Cue(0.0, 10.0, "hello world again", words=[
+            (0.0, 0.5, "hello"), (0.5, 1.0, "world"),
+            (9.0, 9.5, "again")])
+        dialogues = [ln for ln in build_ass([cue]).splitlines()
+                     if ln.startswith("Dialogue:")]
+        # First phrase must not hang on screen through the 8s pause.
+        self.assertIn("0:00:00.00,0:00:01.60", dialogues[0])
 
 
 if __name__ == "__main__":
