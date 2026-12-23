@@ -106,7 +106,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "after": 10.0,
     "multiplier": 2.8,
     "min_msgs": 5,
-    "mode": "blur",
+    "mode": "split",
     "top": 5,
     "max_height": 720,
     # Captions/motion are implemented in src/captions.py + src/motion.py
@@ -120,7 +120,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "caption_highlight": True,
     "caption_highlight_color": DEFAULT_HIGHLIGHT_COLOUR,  # "#FFD700"
     "caption_highlight_colour": DEFAULT_HIGHLIGHT_COLOUR,  # alias, kept in sync
-    "motion": "subtle",        # off | subtle | bold
+    "motion": "off",        # off | subtle | bold (reference style: off)
     # Signal fusion tiers (src/fusion.py, coordinator-integrated):
     # 1) volume+chat, 2) chat-only, 3) volume-only filling remaining slots.
     # require_both_signals=True is the strict mode: volume must correspond
@@ -273,8 +273,8 @@ def validate_settings(raw: Any) -> Dict[str, Any]:
     if "max_height" in raw:
         settings["max_height"] = _check_int("max_height", raw["max_height"], 144, 2160)
     if "mode" in raw:
-        if raw["mode"] not in ("blur", "crop"):
-            raise ValidationError('settings.mode must be "blur" or "crop".')
+        if raw["mode"] not in ("split", "blur", "crop"):
+            raise ValidationError('settings.mode must be "split", "blur" or "crop".')
         settings["mode"] = raw["mode"]
     for key, allowed in (
         ("captions", ("off", "auto", "whisper")),
@@ -661,7 +661,7 @@ def _finish_with_windows(job: Dict[str, Any], video_path: Path,
         caption_highlight=settings.get("caption_highlight", True),
         caption_highlight_color=settings.get(
             "caption_highlight_color", DEFAULT_HIGHLIGHT_COLOUR),
-        motion=settings.get("motion", "subtle"),
+        motion=settings.get("motion", "off"),
         source_title=job.get("_source_title", ""),
         streamer=job.get("_streamer", ""),
         platform=job.get("_platform_name", ""),

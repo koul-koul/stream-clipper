@@ -122,7 +122,11 @@
                 <span class="field-label" id="mode-label">Vertical framing</span>
                 <div class="segmented" role="radiogroup" aria-labelledby="mode-label">
                   <span class="segment">
-                    <input type="radio" id="mode-blur" name="mode" value="blur" checked>
+                    <input type="radio" id="mode-split" name="mode" value="split" checked>
+                    <label for="mode-split">Split (game / face)</label>
+                  </span>
+                  <span class="segment">
+                    <input type="radio" id="mode-blur" name="mode" value="blur">
                     <label for="mode-blur">Blur fill</label>
                   </span>
                   <span class="segment">
@@ -178,9 +182,9 @@
               <div class="field">
                 <label for="set-motion">Motion graphics</label>
                 <select id="set-motion">
-                  <option value="subtle" selected>Subtle</option>
+                  <option value="subtle">Subtle</option>
                   <option value="bold">Bold</option>
-                  <option value="off">Off</option>
+                  <option value="off" selected>Off</option>
                 </select>
                 <p class="hint">Hook card, spike badge, progress bar and a gentle punch-in at the peak.</p>
               </div>

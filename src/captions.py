@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import html
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
@@ -60,6 +61,10 @@ __all__ = [
     "DEFAULT_HIGHLIGHT_COLOUR",
     "HIGHLIGHT_COLOUR_PRESETS",
     "transcribe_audio",
+    "transcribe_windows",
+    "ensure_word_timings",
+    "cues_missing_word_timings",
+    "ESTIMATED_TIMINGS_WARNING",
 ]
 
 # (start_seconds, end_seconds, word)
@@ -86,6 +91,10 @@ class Cue:
     end: float
     text: str
     words: List[WordTiming] = field(default_factory=list)
+    # True only when ``words`` were estimated proportionally (last-resort
+    # fallback in ensure_word_timings) rather than measured from audio.
+    # Estimated karaoke drifts out of sync; callers must surface this.
+    timings_estimated: bool = False
 
     def __post_init__(self) -> None:
         self.start = max(0.0, float(self.start))
@@ -284,7 +293,8 @@ def slice_cues(cues: Sequence[Cue], clip_start: float, clip_end: float) -> List[
                 min(w_end, clip_end) - clip_start,
                 word,
             ))
-        sliced.append(Cue(start=new_start, end=new_end, text=cue.text, words=words))
+        sliced.append(Cue(start=new_start, end=new_end, text=cue.text, words=words,
+                          timings_estimated=cue.timings_estimated))
     sliced.sort(key=lambda c: (c.start, c.end))
     return sliced
 
@@ -378,9 +388,16 @@ _STYLES = {
     ),
 }
 
-# Retention packaging: never show a wall of text. Word-timed cues are split
-# into short phrase cues of at most this many words in build_ass.
+# Retention packaging: never show a wall of text. Cues are split into
+# short single-line phrase cues in build_ass: at most this many words AND
+# at most this many characters, so a phrase fits on ONE line at the bold
+# 76px size inside the 80px side margins (the uploaded-clip look: one
+# line, yellow karaoke highlight moving word by word). A single word
+# longer than the budget still renders alone.
 _MAX_WORDS_PER_PHRASE = 5
+_MAX_CHARS_PER_PHRASE = 24
+# Caption clears this long after its last word ends (pause handling).
+_PHRASE_HOLD_SECONDS = 0.6
 
 
 # Built-in karaoke highlight: amber-yellow, the Twitch-clip look. This is
@@ -453,6 +470,7 @@ def build_ass(
     font_name: str = DEFAULT_FONT,
     highlight_color: Optional[str] = None,
     highlight_colour: Optional[str] = None,
+    allow_estimated_timings: bool = True,
 ) -> str:
     """Build an ASS subtitle document for burning into a vertical clip.
 
@@ -471,18 +489,37 @@ def build_ass(
     named preset (see ``HIGHLIGHT_COLOUR_PRESETS``); invalid values
     fall back to yellow. ``highlight_words=False`` disables karaoke
     entirely (plain phrase, no ``\\k`` tags). Cues without word
-    timings render as a plain phrase in the base colour. Burn with FFmpeg's
+    timings get estimated word timings (proportional to word length
+    across the cue span) so they still render as single-line karaoke
+    instead of a multi-line wall of text -- but estimated timings
+    drift out of sync with speech, so that path always emits a
+    ``UserWarning`` (never silent), and
+    ``allow_estimated_timings=False`` raises instead. The pipeline
+    obtains real timings first via :func:`ensure_word_timings`;
+    estimation is only its explicit, reported last resort. Burn with FFmpeg's
     ``subtitles=`` filter (requires libass); combine with motion graphics via
     ``motion.merge_ass`` or by chaining two ``subtitles=`` filters.
 
-    Retention packaging (v2): long word-timed cues are split into short phrase
-    cues of at most ~5 words, each timed from its own words, so the larger
-    type never becomes a wall of text; and identical cues that overlap in time
+    Retention packaging (v2): long cues are split into short single-line
+    phrase cues (at most ~5 words and ~24 characters, WrapStyle 2 so libass
+    never wraps them), each timed from its own words, so the larger type
+    never becomes a wall of text; and identical cues that overlap in time
     (YouTube rolling auto-captions repeat the same line across consecutive
-    cues) render once, extended to cover the overlap. Cues without word
-    timings are otherwise unchanged, and a repeated line at a different,
-    non-overlapping time still renders again.
+    cues) render once, extended to cover the overlap. A repeated line at a
+    different, non-overlapping time still renders again.
     """
+    if highlight_words:
+        untimed = cues_missing_word_timings(cues)
+        if untimed:
+            if not allow_estimated_timings:
+                raise ValueError(
+                    f"{len(untimed)} caption cue(s) have no word timings; "
+                    "refusing to estimate karaoke timings (they drift out "
+                    "of sync). Run ensure_word_timings(cues, video_path) "
+                    "to obtain real Whisper word timestamps first.")
+            warnings.warn(
+                f"{ESTIMATED_TIMINGS_WARNING} ({len(untimed)} cue(s))",
+                UserWarning, stacklevel=2)
     if style not in _STYLES:
         raise ValueError(f"style must be one of {sorted(_STYLES)}, got {style!r}")
     if width <= 0 or height <= 0:
@@ -514,7 +551,7 @@ def build_ass(
         "ScriptType: v4.00+",
         f"PlayResX: {width}",
         f"PlayResY: {height}",
-        "WrapStyle: 0",
+        "WrapStyle: 2",  # no automatic wrapping: captions are single-line
         "ScaledBorderAndShadow: yes",
         "",
         "[V4+ Styles]",
@@ -578,14 +615,16 @@ def _dedupe_overlapping(cues: Sequence[Cue]) -> List[Cue]:
                 duplicate_index = index
                 break
         if duplicate_index is None:
-            kept.append(Cue(cue.start, cue.end, cue.text, list(cue.words)))
+            kept.append(Cue(cue.start, cue.end, cue.text, list(cue.words),
+                            timings_estimated=cue.timings_estimated))
         else:
             existing = kept[duplicate_index]
             start = min(existing.start, cue.start)
             end = max(existing.end, cue.end)
             # Keep whichever copy carries word timings for karaoke.
             words = existing.words or list(cue.words)
-            kept[duplicate_index] = Cue(start, end, existing.text, list(words))
+            kept[duplicate_index] = Cue(start, end, existing.text, list(words),
+                                        timings_estimated=existing.timings_estimated)
     return kept
 
 
@@ -597,33 +636,84 @@ def _words_cover_text(cue: Cue) -> bool:
     return tokens(" ".join(w for _s, _e, w in cue.words)) == tokens(cue.text)
 
 
-def _phrase_cues(cue: Cue, highlight_words: bool) -> List[Cue]:
-    """Split a long word-timed cue into <=5-word phrase cues.
+def _estimated_word_timings(cue: Cue) -> List[WordTiming]:
+    """Estimate word timings for a cue that has none.
 
-    Each phrase starts at its first word (the first phrase keeps the cue
-    start, preserving any leading-silence karaoke span) and ends where the
-    next phrase's first word starts, or at the cue end for the last phrase —
-    so karaoke ``\\k`` spans stay correct within every phrase. Cues with
-    <=5 timed words, and cues without word timings, pass through unchanged.
-    With highlighting off, a cue is only split when its words cover the full
-    text, so no words are lost from the plain-phrase rendering.
+    The cue span is divided between its words in proportion to word
+    length (+1 for the following space), so untimed cues (platform
+    captions, hand-built cues) still chunk into single-line phrases
+    with a moving karaoke highlight instead of rendering as one
+    multi-line plain phrase.
+    """
+    tokens = cue.text.split()
+    if not tokens or cue.end <= cue.start:
+        return []
+    weights = [len(token) + 1 for token in tokens]
+    total = float(sum(weights))
+    span = cue.end - cue.start
+    timings: List[WordTiming] = []
+    cursor = cue.start
+    for token, weight in zip(tokens, weights):
+        end = cursor + span * weight / total
+        timings.append((cursor, min(end, cue.end), token))
+        cursor = end
+    return timings
+
+
+def _phrase_cues(cue: Cue, highlight_words: bool) -> List[Cue]:
+    """Split a cue into short single-line phrase cues.
+
+    Chunks hold at most ``_MAX_WORDS_PER_PHRASE`` words and
+    ``_MAX_CHARS_PER_PHRASE`` characters (greedy), so each phrase fits
+    on one line at caption size. Each phrase starts at its first word
+    (the first phrase keeps the cue start, preserving any
+    leading-silence karaoke span) and ends where the next phrase's
+    first word starts, or at the cue end for the last phrase — so
+    karaoke ``\\k`` spans stay correct within every phrase. Cues
+    without word timings get estimated timings first (see
+    :func:`_estimated_word_timings`); with highlighting off the same
+    chunks render as plain single-line phrases. When timed words do
+    not cover the cue text and highlighting is off, the cue passes
+    through unchanged so no words are lost.
     """
     words = sorted(
         (w for w in cue.words if w[2].strip()), key=lambda w: w[0]
     )
-    if len(words) <= _MAX_WORDS_PER_PHRASE:
+    if not words:
+        words = _estimated_word_timings(cue)
+        if not words:
+            return [cue]
+    elif not highlight_words and not _words_cover_text(cue):
         return [cue]
-    if not highlight_words and not _words_cover_text(cue):
-        return [cue]
+    chunks: List[List[WordTiming]] = []
+    current: List[WordTiming] = []
+    current_chars = 0
+    for word in words:
+        word_chars = len(word[2].strip())
+        added = word_chars if not current else current_chars + 1 + word_chars
+        # A pause inside a cue starts a new phrase: the caption must
+        # clear during silence, not hang with a stretched karaoke span.
+        pause = bool(current) and word[0] - current[-1][1] > 1.0
+        if current and (pause or len(current) >= _MAX_WORDS_PER_PHRASE
+                        or added > _MAX_CHARS_PER_PHRASE):
+            chunks.append(current)
+            current, current_chars = [word], word_chars
+        else:
+            current.append(word)
+            current_chars = added
+    if current:
+        chunks.append(current)
     phrases: List[Cue] = []
-    for offset in range(0, len(words), _MAX_WORDS_PER_PHRASE):
-        chunk = words[offset:offset + _MAX_WORDS_PER_PHRASE]
-        start = cue.start if offset == 0 else chunk[0][0]
-        next_offset = offset + _MAX_WORDS_PER_PHRASE
-        if next_offset < len(words):
-            end = words[next_offset][0]
+    for index, chunk in enumerate(chunks):
+        start = cue.start if index == 0 else chunk[0][0]
+        if index + 1 < len(chunks):
+            end = chunks[index + 1][0][0]
         else:
             end = cue.end
+        # A long pause after the phrase's last word must not keep the
+        # caption (and its final karaoke span) hanging on screen:
+        # clear it shortly after speech stops.
+        end = min(end, chunk[-1][1] + _PHRASE_HOLD_SECONDS)
         # Degenerate/duplicate timestamps must not produce an empty event.
         end = max(end, chunk[-1][1], start + 0.01)
         phrases.append(Cue(
@@ -631,6 +721,7 @@ def _phrase_cues(cue: Cue, highlight_words: bool) -> List[Cue]:
             end=end,
             text=" ".join(w.strip() for _s, _e, w in chunk),
             words=list(chunk),
+            timings_estimated=cue.timings_estimated,
         ))
     return phrases
 
@@ -856,3 +947,122 @@ def transcribe_windows(
             cues.extend(_cues_from_segments(segments, offset=start))
     cues.sort(key=lambda c: (c.start, c.end))
     return cues
+
+
+# --------------------------------------------------------------------------
+# Real word timings (never estimate silently)
+# --------------------------------------------------------------------------
+
+ESTIMATED_TIMINGS_WARNING = (
+    "Caption word timings were ESTIMATED, not measured from audio: "
+    "karaoke highlighting may drift out of sync with speech.")
+
+
+def cues_missing_word_timings(cues: Sequence[Cue]) -> List[Cue]:
+    """Cues with text but no per-word timings (karaoke would estimate)."""
+    return [c for c in cues if c.text.strip() and c.end > c.start
+            and not c.words]
+
+
+def ensure_word_timings(
+    cues: Sequence[Cue],
+    audio_or_video_path: Union[str, Path, None] = None,
+    *,
+    model_size: str = "base",
+    language: Optional[str] = None,
+    allow_estimated_fallback: bool = True,
+) -> Tuple[List[Cue], dict]:
+    """Guarantee every cue carries word timings measured from audio.
+
+    Cues that already have word timings pass through unchanged. For
+    cues without them (platform SRT/VTT, hand-built cues), the audio
+    around those cues is transcribed with faster-whisper
+    ``word_timestamps=True`` (:func:`transcribe_windows`) and the
+    measured words are attached, re-anchoring each cue to its first/
+    last spoken word so display and highlight track the speech --
+    proportional estimation across a cue span drifts badly whenever
+    the cue boundaries or speaking rate are uneven (the sample-v3
+    out-of-sync captions).
+
+    Estimation is only an explicit last resort: when no audio path is
+    given, Whisper is unavailable/fails, or a cue gets no measured
+    words, that cue is marked ``timings_estimated=True``, a
+    ``UserWarning`` is emitted, and the report carries the warning
+    for the queue/UI. With ``allow_estimated_fallback=False`` those
+    cases raise :class:`CaptionsUnavailable` instead.
+
+    Returns ``(cues, report)``; report keys: ``word_timings_source``
+    (``real`` | ``whisper`` | ``mixed`` | ``estimated`` | ``none``),
+    ``estimated_cue_count``, ``warning`` (str or None). Input cues are
+    not mutated.
+    """
+    result = [Cue(c.start, c.end, c.text, list(c.words),
+                  timings_estimated=c.timings_estimated) for c in cues]
+    missing = cues_missing_word_timings(result)
+    if not result:
+        return result, {"word_timings_source": "none",
+                        "estimated_cue_count": 0, "warning": None}
+    if not missing:
+        source = ("estimated" if any(c.timings_estimated for c in result)
+                  else "real")
+        return result, {"word_timings_source": source,
+                        "estimated_cue_count": sum(
+                            1 for c in result if c.timings_estimated),
+                        "warning": (ESTIMATED_TIMINGS_WARNING
+                                    if source == "estimated" else None)}
+
+    measured: List[WordTiming] = []
+    measured_cues: List[Cue] = []
+    failure = None
+    if audio_or_video_path is None:
+        failure = "no audio/video path supplied"
+    else:
+        spans = [(max(0.0, c.start - 0.25), c.end + 0.25) for c in missing]
+        try:
+            measured_cues = [c for c in transcribe_windows(
+                audio_or_video_path, spans, model_size=model_size,
+                language=language) if c.words]
+            for cue in measured_cues:
+                measured.extend(cue.words)
+        except Exception as exc:  # unavailable model/ffmpeg/decode
+            failure = str(exc)
+    measured.sort()
+
+    # Platform cue boundaries can be seconds off the audio, so do not
+    # graft measured words onto untimed cues by timestamp overlap:
+    # replace covered untimed cues with the measured Whisper cues
+    # themselves (text + timing both from the audio). A cue counts as
+    # covered when measured speech exists near it; uncovered cues
+    # (silence Whisper heard nothing in) fall back explicitly below.
+    estimated = 0
+    uncovered: List[Cue] = []
+    for cue in missing:
+        covered = any(cue.start - 2.5 <= w[0] < cue.end + 2.5
+                      for w in measured)
+        if covered:
+            continue
+        uncovered.append(cue)
+        if allow_estimated_fallback:
+            cue.words = _estimated_word_timings(cue)
+            cue.timings_estimated = True
+            estimated += 1
+        else:
+            raise CaptionsUnavailable(
+                "Could not obtain real word timings for caption cue "
+                f"{cue.text[:60]!r} ({failure or 'no speech measured'}); "
+                "refusing to estimate karaoke timings.")
+    if measured_cues:
+        covered_ids = {id(c) for c in missing if c not in uncovered}
+        result = [c for c in result if id(c) not in covered_ids]
+        result.extend(measured_cues)
+        result.sort(key=lambda c: (c.start, c.end))
+    if estimated:
+        warning = (f"{ESTIMATED_TIMINGS_WARNING} ({estimated} cue(s)"
+                   + (f"; {failure}" if failure else "") + ")")
+        warnings.warn(warning, UserWarning, stacklevel=2)
+        source = "estimated" if estimated == len(missing) else "mixed"
+    else:
+        warning = None
+        source = "whisper"
+    return result, {"word_timings_source": source,
+                    "estimated_cue_count": estimated, "warning": warning}

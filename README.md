@@ -6,14 +6,17 @@ Paste a Twitch or YouTube VOD link. Stream Clipper reads the chat replay,
 listens for volume spikes, transcribes the promising moments, and
 retention-scores every candidate on what is actually said — then cuts
 vertical 9:16 clips with topic-aware boundaries (never mid-sentence,
-never trailing off-topic) and word-by-word yellow karaoke captions.
+never trailing off-topic) in the reference split-screen style:
+gameplay on the top half, streamer's face on the bottom half, panels
+meeting directly at the centre seam (no brand bar), with word-by-word
+yellow karaoke captions.
 
 - **Signal priority:** 1) chat + volume spike together, 2) chat spike
   only, 3) volume spike only — with a retention quality bar that can
   veto every tier, so loud-but-empty moments never become clips.
 - **Proven live:** clips produced by this pipeline are published on
   Instagram at [@streamclips183](https://www.instagram.com/streamclips183).
-- **164 automated tests**, dark/minimal local web UI, no build step.
+- **189 automated tests**, dark/minimal local web UI, no build step.
 
 > Only clip streams you own or have explicit creator permission to
 > repost (e.g. official creator clipping programs).
@@ -27,7 +30,8 @@ VOD link (Twitch / YouTube / yt-dlp sites)
   -> transcription of candidate windows only (platform captions or local Whisper)
   -> retention scoring 0-100 (hook, speech, story, chat, volume) + quality bar
   -> topic-context window refinement (setup -> payoff, off-topic trimmed)
-  -> FFmpeg cut to 1080x1920, karaoke captions + motion graphics burned in
+  -> FFmpeg cut to 1080x1920 split-screen (gameplay over facecam),
+     karaoke captions + coloured hook title burned in
   -> review queue with scores, reasons, hooks and ready-to-post captions
 ```
 
@@ -51,9 +55,16 @@ Detects hype moments in timestamped stream chat logs, retention-scores candidate
    ```
 3. Clip your own VOD + chat log (JSON, TwitchDownloader chat export, or CSV `time,user,message`):
    ```powershell
-   python -m src.main clip --video path\to\vod.mp4 --chat path\to\chat.json --mode blur
+   python -m src.main clip --video path\to\vod.mp4 --chat path\to\chat.json
    ```
-   - `--mode blur` (default): blurred vertical background + sharp centered 16:9 stream frame.
+   - `--mode split` (default): reference style -- gameplay panel on
+     top (half the height), facecam panel directly below it (half),
+     no brand bar or black strips. The facecam is cropped from
+     its corner overlay in the source (bottom-left by default;
+     `facecam` setting accepts other corners, an explicit fractional
+     `x:y:w:h` crop, or `none` for a blurred-fill bottom panel when
+     the source has no facecam).
+   - `--mode blur`: blurred vertical background + sharp centered 16:9 stream frame.
    - `--mode crop`: center-cropped 9:16 vertical frame.
 4. Install optional API publishing dependencies:
    ```powershell
@@ -116,8 +127,14 @@ hold an Instagram viewer's attention. Selection now works differently:
   for a cold viewer to follow, and end when that topic/sentence
   completes or pays off, trimming trailing off-topic drift even if chat
   is still spiking. Context completeness/coherence is scored, and each
-  clip carries a topic label plus a context reason. Roughly 15-45s,
-  dead air trimmed. The first ~2 seconds show a truthful on-screen
+  clip carries a topic label plus a context reason. Sentence
+  completion is enforced at both edges (`refine_window`): a clip must
+  not cut while the speaker is still talking, so the end extends to
+  sentence/topic completion — terminal punctuation, a pause, or no
+  continuation — past the soft max up to a hard 2-minute cap, and
+  otherwise trims back to the last complete sentence; the start is
+  treated the same way, and incomplete edges are heavily penalised in
+  scoring. Roughly 15-45s, dead air trimmed. The first ~2 seconds show a truthful on-screen
   hook quote from the transcript; captions are large, word-by-word,
   and inside the Instagram safe zone.
 - **Explainability**: each clip shows its retention score, breakdown
@@ -135,13 +152,8 @@ hold an Instagram viewer's attention. Selection now works differently:
 
 ### Subtitles and motion graphics
 
-- **Subtitles** are burned into each clip, timed to speech, with
-  **word-by-word karaoke highlighting**: the currently-spoken word is
-  highlighted (yellow `#FFD700` by default) via ASS `\k` timing, built
-  into the pipeline. In the web UI settings you can turn the karaoke
-  highlight off or change its colour (presets or any hex colour);
-  settings fields are `caption_highlight` (default `true`) and
-  `caption_highlight_colour` (default `"#FFD700"`). Plus `.srt`/`.vtt`
+- **Subtitles** are burned into each clip, timed to speech, with   **word-by-word karaoke highlighting**: the currently-spoken word is   highlighted (yellow `#FFD700` by default) via ASS `\k` timing, built   into the pipeline. Captions are **single-line** short chunks (max 5 words / 24 characters, no wrapping) advancing as he speaks; cues without word timings (platform SRT/VTT) are re-timed from the audio with faster-whisper word timestamps before cutting (`ensure_word_timings`), so the highlight stays in sync; proportional estimation is only an explicit last resort and is flagged in `queue.json` (`caption_timing_warning`) and the web UI, never silent. In the web UI settings you can turn the karaoke   highlight off or change its colour (presets or any hex colour);   settings fields are `caption_highlight` (default `true`) and   `caption_highlight_colour` (default `"#FFD700"`). 
+  Plus `.srt`/`.vtt`
   sidecars per clip. `Auto` uses platform
   caption tracks downloaded with the VOD when available. `Whisper` transcribes
   locally with the optional [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
@@ -150,9 +162,12 @@ hold an Instagram viewer's attention. Selection now works differently:
   "No captions available" instead of faking subtitles. Transcription accuracy
   varies with language, slang, shouting and game audio — treat captions as a
   reviewable draft. English works best.
-- **Motion graphics** (off / subtle / bold): hook card at clip start,
-  spike-score badge at the peak, progress bar, and a gentle punch-in zoom on
-  the spike moment. Implemented with FFmpeg/ASS filters, no extra assets.
+- **Hook title**: the clip's topic/context line in vivid yellow bold
+  display type (heavy black outline), horizontally centred just
+  above the seam between the two panels -- on the gameplay, never
+  over the creator's face -- for the first ~4 seconds.
+  **Motion graphics** (off by default / subtle / bold): spike-score
+  badge, progress bar and punch-in zoom remain available in settings.
 
 ### What it can and can't clip
 
@@ -173,10 +188,12 @@ hold an Instagram viewer's attention. Selection now works differently:
 
 ### Instagram captions and hooks per clip
 
-Each clip card also gets a ready-to-post Instagram caption with 2-3 ranked
-hook options, generated locally (no API keys, no third-party service) from
-the clip's transcript/chat, tier/signals, spike size, timestamp and source
-title/streamer when yt-dlp metadata is available. A humanizer pass strips
+Each clip card also gets a ready-to-post Instagram caption, generated
+locally (no API keys, no third-party service) from the clip's
+transcript. Format: first line is only the clip's context/hook line,
+then a blank line, then one long paragraph about the clip (setup, what
+happens, payoff, streamer credited naturally), then a few hashtags.
+No stream title, peak time, or chat-spike stats in the caption. A humanizer pass strips
 stock AI phrasing and generic hype. Edit the caption in place, tap another
 hook to swap it in, and copy it into Instagram. Hooks/caption/hashtags are
 stored in `queue.json` (`hooks`, `caption`, `hashtags`, `post_caption`).
@@ -193,7 +210,7 @@ the CLI with `--live`.
 
 ## Tests
 
-164 tests covering platform detection, chat/volume fusion, retention
+189 tests covering platform detection, chat/volume fusion, retention
 scoring, topic-context boundaries, karaoke caption timing, selection
 fairness, and the web API lifecycle:
 

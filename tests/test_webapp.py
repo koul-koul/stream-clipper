@@ -191,7 +191,7 @@ class TestValidation(WebAppTestCase):
         self.assertEqual(settings["captions"], "auto")
         self.assertEqual(settings["retention_threshold"], 45.0)
         self.assertEqual(settings["caption_style"], "bold")
-        self.assertEqual(settings["motion"], "subtle")
+        self.assertEqual(settings["motion"], "off")
         settings = webapp.validate_settings(
             {"captions": "whisper", "caption_style": "minimal", "motion": "off"})
         self.assertEqual(settings["captions"], "whisper")
@@ -260,7 +260,7 @@ class TestJobLifecycle(WebAppTestCase):
         self.assertEqual(clip["source"], "chat")
         self.assertEqual(clip["signals"], ["chat"])
         self.assertEqual(clip["combined_score"], clip["chat_score"])
-        self.assertIn("chat spike", clip["caption"])
+        self.assertNotIn("chat spike", clip["caption"])
         self.assertEqual(clip["captions_status"], "platform")
         self.assertTrue(clip["retention_passed"], clip)
         self.assertGreaterEqual(clip["retention_score"], 45)
@@ -330,7 +330,7 @@ class TestJobLifecycle(WebAppTestCase):
         self.assertFalse(job["platform_captions"])
         clip = job["clips"][0]
         self.assertEqual(clip["source"], "audio")
-        self.assertIn("audio peak", clip["caption"])
+        self.assertNotIn("audio peak (", clip["caption"])
         self.assertNotIn("chat spike", clip["caption"])
         self.assertEqual(job["timeline"], [{"t": 30.0, "count": 10.0}])
         self.assertEqual(job["audio_timeline"], [{"t": 30.0, "db": -10.0}])
