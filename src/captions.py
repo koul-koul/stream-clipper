@@ -378,9 +378,14 @@ _STYLES = {
     ),
 }
 
-# Retention packaging: never show a wall of text. Word-timed cues are split
-# into short phrase cues of at most this many words in build_ass.
+# Retention packaging: never show a wall of text. Cues are split into
+# short single-line phrase cues in build_ass: at most this many words AND
+# at most this many characters, so a phrase fits on ONE line at the bold
+# 76px size inside the 80px side margins (the uploaded-clip look: one
+# line, yellow karaoke highlight moving word by word). A single word
+# longer than the budget still renders alone.
 _MAX_WORDS_PER_PHRASE = 5
+_MAX_CHARS_PER_PHRASE = 24
 
 
 # Built-in karaoke highlight: amber-yellow, the Twitch-clip look. This is
@@ -471,17 +476,19 @@ def build_ass(
     named preset (see ``HIGHLIGHT_COLOUR_PRESETS``); invalid values
     fall back to yellow. ``highlight_words=False`` disables karaoke
     entirely (plain phrase, no ``\\k`` tags). Cues without word
-    timings render as a plain phrase in the base colour. Burn with FFmpeg's
+    timings get estimated word timings (proportional to word length
+    across the cue span) so they still render as single-line karaoke
+    instead of a multi-line wall of text. Burn with FFmpeg's
     ``subtitles=`` filter (requires libass); combine with motion graphics via
     ``motion.merge_ass`` or by chaining two ``subtitles=`` filters.
 
-    Retention packaging (v2): long word-timed cues are split into short phrase
-    cues of at most ~5 words, each timed from its own words, so the larger
-    type never becomes a wall of text; and identical cues that overlap in time
+    Retention packaging (v2): long cues are split into short single-line
+    phrase cues (at most ~5 words and ~24 characters, WrapStyle 2 so libass
+    never wraps them), each timed from its own words, so the larger type
+    never becomes a wall of text; and identical cues that overlap in time
     (YouTube rolling auto-captions repeat the same line across consecutive
-    cues) render once, extended to cover the overlap. Cues without word
-    timings are otherwise unchanged, and a repeated line at a different,
-    non-overlapping time still renders again.
+    cues) render once, extended to cover the overlap. A repeated line at a
+    different, non-overlapping time still renders again.
     """
     if style not in _STYLES:
         raise ValueError(f"style must be one of {sorted(_STYLES)}, got {style!r}")
@@ -514,7 +521,7 @@ def build_ass(
         "ScriptType: v4.00+",
         f"PlayResX: {width}",
         f"PlayResY: {height}",
-        "WrapStyle: 0",
+        "WrapStyle: 2",  # no automatic wrapping: captions are single-line
         "ScaledBorderAndShadow: yes",
         "",
         "[V4+ Styles]",
@@ -597,31 +604,75 @@ def _words_cover_text(cue: Cue) -> bool:
     return tokens(" ".join(w for _s, _e, w in cue.words)) == tokens(cue.text)
 
 
-def _phrase_cues(cue: Cue, highlight_words: bool) -> List[Cue]:
-    """Split a long word-timed cue into <=5-word phrase cues.
+def _estimated_word_timings(cue: Cue) -> List[WordTiming]:
+    """Estimate word timings for a cue that has none.
 
-    Each phrase starts at its first word (the first phrase keeps the cue
-    start, preserving any leading-silence karaoke span) and ends where the
-    next phrase's first word starts, or at the cue end for the last phrase —
-    so karaoke ``\\k`` spans stay correct within every phrase. Cues with
-    <=5 timed words, and cues without word timings, pass through unchanged.
-    With highlighting off, a cue is only split when its words cover the full
-    text, so no words are lost from the plain-phrase rendering.
+    The cue span is divided between its words in proportion to word
+    length (+1 for the following space), so untimed cues (platform
+    captions, hand-built cues) still chunk into single-line phrases
+    with a moving karaoke highlight instead of rendering as one
+    multi-line plain phrase.
+    """
+    tokens = cue.text.split()
+    if not tokens or cue.end <= cue.start:
+        return []
+    weights = [len(token) + 1 for token in tokens]
+    total = float(sum(weights))
+    span = cue.end - cue.start
+    timings: List[WordTiming] = []
+    cursor = cue.start
+    for token, weight in zip(tokens, weights):
+        end = cursor + span * weight / total
+        timings.append((cursor, min(end, cue.end), token))
+        cursor = end
+    return timings
+
+
+def _phrase_cues(cue: Cue, highlight_words: bool) -> List[Cue]:
+    """Split a cue into short single-line phrase cues.
+
+    Chunks hold at most ``_MAX_WORDS_PER_PHRASE`` words and
+    ``_MAX_CHARS_PER_PHRASE`` characters (greedy), so each phrase fits
+    on one line at caption size. Each phrase starts at its first word
+    (the first phrase keeps the cue start, preserving any
+    leading-silence karaoke span) and ends where the next phrase's
+    first word starts, or at the cue end for the last phrase — so
+    karaoke ``\\k`` spans stay correct within every phrase. Cues
+    without word timings get estimated timings first (see
+    :func:`_estimated_word_timings`); with highlighting off the same
+    chunks render as plain single-line phrases. When timed words do
+    not cover the cue text and highlighting is off, the cue passes
+    through unchanged so no words are lost.
     """
     words = sorted(
         (w for w in cue.words if w[2].strip()), key=lambda w: w[0]
     )
-    if len(words) <= _MAX_WORDS_PER_PHRASE:
+    if not words:
+        words = _estimated_word_timings(cue)
+        if not words:
+            return [cue]
+    elif not highlight_words and not _words_cover_text(cue):
         return [cue]
-    if not highlight_words and not _words_cover_text(cue):
-        return [cue]
+    chunks: List[List[WordTiming]] = []
+    current: List[WordTiming] = []
+    current_chars = 0
+    for word in words:
+        word_chars = len(word[2].strip())
+        added = word_chars if not current else current_chars + 1 + word_chars
+        if current and (len(current) >= _MAX_WORDS_PER_PHRASE
+                        or added > _MAX_CHARS_PER_PHRASE):
+            chunks.append(current)
+            current, current_chars = [word], word_chars
+        else:
+            current.append(word)
+            current_chars = added
+    if current:
+        chunks.append(current)
     phrases: List[Cue] = []
-    for offset in range(0, len(words), _MAX_WORDS_PER_PHRASE):
-        chunk = words[offset:offset + _MAX_WORDS_PER_PHRASE]
-        start = cue.start if offset == 0 else chunk[0][0]
-        next_offset = offset + _MAX_WORDS_PER_PHRASE
-        if next_offset < len(words):
-            end = words[next_offset][0]
+    for index, chunk in enumerate(chunks):
+        start = cue.start if index == 0 else chunk[0][0]
+        if index + 1 < len(chunks):
+            end = chunks[index + 1][0][0]
         else:
             end = cue.end
         # Degenerate/duplicate timestamps must not produce an empty event.

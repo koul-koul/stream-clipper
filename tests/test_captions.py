@@ -3,6 +3,7 @@
 import sys
 import tempfile
 import types
+import re
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -166,11 +167,16 @@ class BuildAssTests(unittest.TestCase):
                                                 (1.0, 2.0, "word")])
         self.assertIn("{\\k50}{\\k50}late", build_ass([cue]))
 
-    def test_phrase_level_without_words_or_when_highlight_off(self):
+    def test_untimed_cue_gets_estimated_karaoke_highlight_off_plain(self):
+        # No word timings: estimated timings keep the single-line
+        # karaoke look instead of a multi-line plain phrase.
         plain = Cue(0.0, 2.0, "no word timings")
         ass = build_ass([plain])
-        self.assertIn("CaptionPhrase", ass)
-        self.assertNotIn("\\k", ass)
+        self.assertIn("\\k", ass)
+        self.assertIn("Dialogue: 0,0:00:00.00,0:00:02.00,Caption,", ass)
+        ass_plain = build_ass([plain], highlight_words=False)
+        self.assertNotIn("\\k", ass_plain)
+        self.assertIn("CaptionPhrase", ass_plain)
 
         with_words = Cue(0.0, 2.0, "has words", words=[(0.0, 2.0, "has")])
         ass_off = build_ass([with_words], highlight_words=False)
@@ -191,7 +197,7 @@ class BuildAssTests(unittest.TestCase):
     def test_escaping(self):
         self.assertEqual(escape_ass_text("a{b}c\\d\ne"), "a\\{b\\}c\\\\d\\Ne")
         cue = Cue(0.0, 2.0, "GG {no way} \\o/")
-        ass = build_ass([cue])
+        ass = build_ass([cue], highlight_words=False)
         self.assertIn("GG \\{no way\\} \\\\o/", ass)
 
     def test_empty_cues_still_valid_document(self):
@@ -238,11 +244,26 @@ class BuildAssTests(unittest.TestCase):
         self.assertIn("Dialogue: 0,0:00:05.00,0:00:06.00,Caption,", dialogues[2])
         self.assertIn("{\\k50}w10 {\\k50}w11", dialogues[2])
 
-    def test_long_cue_without_word_timings_unchanged(self):
+    def test_long_cue_without_word_timings_splits_single_line(self):
+        # Regression: untimed long cues used to render as one
+        # multi-line plain phrase. Now they chunk like timed cues.
         cue = Cue(0.0, 4.0, "one two three four five six seven eight")
         dialogues = self._dialogues(build_ass([cue]))
-        self.assertEqual(len(dialogues), 1)
-        self.assertIn("one two three four five six seven eight", dialogues[0])
+        self.assertGreater(len(dialogues), 1)
+        for line in dialogues:
+            self.assertIn("\\k", line)  # estimated karaoke timings
+            text = line.rsplit(",,", 1)[-1]
+            plain = re.sub(r"\{[^}]*\}", "", text)
+            self.assertLessEqual(len(plain.strip()), 24)
+
+    def test_phrases_fit_single_line_char_budget(self):
+        # Long words chunk earlier than the 5-word cap so no phrase
+        # wraps to a second line at caption size.
+        cue = Cue(0.0, 3.0, "His C6 shouldn't be single target.")
+        dialogues = self._dialogues(build_ass([cue]))
+        self.assertGreater(len(dialogues), 1)
+        ass = build_ass([cue])
+        self.assertIn("WrapStyle: 2", ass)  # libass never wraps
 
     def test_long_cue_splits_as_plain_phrases_when_highlight_off(self):
         words = [(float(i), float(i) + 1.0, f"w{i}") for i in range(7)]
@@ -263,9 +284,10 @@ class BuildAssTests(unittest.TestCase):
         dialogues = self._dialogues(ass)
         self.assertEqual(len(dialogues), 3)
         # Rendered once, extended to cover the duplicate's span.
-        self.assertIn("Dialogue: 0,0:00:00.00,0:00:03.00,CaptionPhrase,",
+        self.assertIn("Dialogue: 0,0:00:00.00,0:00:03.00,Caption,",
                       dialogues[0])
-        self.assertEqual(ass.count("hello world"), 2)  # merged + later repeat
+        # Merged + later repeat (karaoke tags sit between the words).
+        self.assertEqual(ass.count("}hello"), 2)
         # Input cues are not mutated by the merge.
         self.assertEqual((cues[0].start, cues[0].end), (0.0, 2.0))
 

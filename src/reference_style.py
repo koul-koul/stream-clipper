@@ -14,7 +14,7 @@ stacks gameplay/clip over facecam. Everything else mirrors it:
   (Tanishq cancelled the subtitle restyle, 2026-12-23).
 - Hook/title: the clip's topic line, horizontally centred just
   above the centre seam (bottom of the gameplay panel, never on the
-  creator's face), shown for the first ~4 seconds. Vivid pink bold
+  creator's face), shown for the first ~4 seconds. Vivid yellow bold
   display type -- a different face from the Arial karaoke subtitles
   but the same punchy feel -- with a heavy black outline/shadow so
   it reads over any gameplay (Tanishq, 2026-12-23; replaces the
@@ -43,11 +43,11 @@ from __future__ import annotations
 # and bottom strip were removed and their height given to the panels.
 PANEL_RATIO = 0.5
 
-# Hook/title styling: vivid pink (#FF2E88, ASS &HAABBGGRR) in a bold
+# Hook/title styling: vivid yellow (#FFD700, ASS &HAABBGGRR) in a bold
 # display face distinct from the subtitles' Arial, heavy black
 # outline + shadow for readability over gameplay.
 HOOK_FONT = "Noto Sans Display"
-HOOK_COLOUR = "&H00882EFF"        # #FF2E88 vivid pink
+HOOK_COLOUR = "&H0000D7FF"        # #FFD700 vivid yellow
 HOOK_OUTLINE_COLOUR = "&H00000000"  # black
 
 # Corner facecam presets as fractional (x, y, w, h) of the source frame.
@@ -133,7 +133,7 @@ def hook_title_ass(hook_text: str, width: int = 1080, height: int = 1920,
     boundary between the gameplay (top) and face (bottom) panels, so
     it sits on the gameplay and never covers the creator's face.
     Bold display face (different from the subtitles' Arial, similar
-    punchy feel) in vivid pink with a heavy black outline and shadow.
+    punchy feel) in vivid yellow with a heavy black outline and shadow.
     Shown for the first ``show_seconds`` only; wraps to at most two
     balanced lines.
     """

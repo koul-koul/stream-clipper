@@ -146,7 +146,7 @@ hold an Instagram viewer's attention. Selection now works differently:
 
 ### Subtitles and motion graphics
 
-- **Subtitles** are burned into each clip, timed to speech, with   **word-by-word karaoke highlighting**: the currently-spoken word is   highlighted (yellow `#FFD700` by default) via ASS `\k` timing, built   into the pipeline. In the web UI settings you can turn the karaoke   highlight off or change its colour (presets or any hex colour);   settings fields are `caption_highlight` (default `true`) and   `caption_highlight_colour` (default `"#FFD700"`). 
+- **Subtitles** are burned into each clip, timed to speech, with   **word-by-word karaoke highlighting**: the currently-spoken word is   highlighted (yellow `#FFD700` by default) via ASS `\k` timing, built   into the pipeline. Captions are **single-line** short chunks (max 5 words / 24 characters, no wrapping) advancing as he speaks; cues without word timings get estimated timings so they never render as a multi-line wall. In the web UI settings you can turn the karaoke   highlight off or change its colour (presets or any hex colour);   settings fields are `caption_highlight` (default `true`) and   `caption_highlight_colour` (default `"#FFD700"`). 
   Plus `.srt`/`.vtt`
   sidecars per clip. `Auto` uses platform
   caption tracks downloaded with the VOD when available. `Whisper` transcribes
@@ -156,7 +156,7 @@ hold an Instagram viewer's attention. Selection now works differently:
   "No captions available" instead of faking subtitles. Transcription accuracy
   varies with language, slang, shouting and game audio — treat captions as a
   reviewable draft. English works best.
-- **Hook title**: the clip's topic/context line in vivid pink bold
+- **Hook title**: the clip's topic/context line in vivid yellow bold
   display type (heavy black outline), horizontally centred just
   above the seam between the two panels -- on the gameplay, never
   over the creator's face -- for the first ~4 seconds.
