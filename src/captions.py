@@ -897,7 +897,7 @@ def transcribe_windows(
     """Transcribe only candidate windows of a long VOD (model loaded once).
 
     A 3-4 hour Twitch VOD has no platform captions and full transcription
-    is slow; retention scoring only needs speech around chat/volume
+    is slow; retention scoring only needs speech around chat
     candidate moments. Each ``(start, end)`` window is extracted with
     FFmpeg and transcribed, cues offset back into source-VOD time.
     Overlapping windows are merged first. Raises CaptionsUnavailable

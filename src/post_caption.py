@@ -205,15 +205,16 @@ def generate_post_caption(
     context/hook line, then a blank line, then one long paragraph about
     the clip -- setup, what happens, payoff, streamer credited
     naturally -- then a few hashtags. No stream title, no peak time,
-    no chat-spike/volume stats, no template filler. The paragraph is
+    no chat-spike stats, no template filler. The paragraph is
     built from the actual transcript so it describes this clip, not a
     generic moment. Nothing is posted anywhere.
     """
-    signals = list(signals or [])
+    # Volume is not a signal (2026-12-24): strip it from legacy input.
+    signals = [s for s in (signals or []) if s != "volume"]
     if not signals:
-        signals = ["volume"] if tier == 3 else ["chat"]
+        signals = ["chat"] if tier == 1 else []
     if tier is None:
-        tier = 1 if signals == ["chat", "volume"] else 3 if signals == ["volume"] else 2
+        tier = 1 if "chat" in signals else 2
     timestamp = format_timestamp(peak_time)
     who = (streamer or "").strip()
     title = re.sub(r"\s+", " ", (source_title or "")).strip()

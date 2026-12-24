@@ -9,7 +9,10 @@ from typing import List, Dict, Any
 from .detect_spikes import SpikeWindow
 from .post_caption import generate_post_caption
 
-from .reference_style import hook_title_ass, parse_facecam, split_filter
+from .reference_style import (
+    decide_layout, fullscreen_filter, hook_title_ass, parse_facecam,
+    split_filter,
+)
 
 try:
     from .captions import (
@@ -53,28 +56,44 @@ def cut_vertical_reel(
     output_path: Path,
     start: float,
     end: float,
-    mode: str = "split",
+    mode: str = "auto",
     facecam: str = "bottom-left",
     width: int = 1080,
     height: int = 1920,
     extra_filters: list | None = None,
     ass_path: Path | None = None,
+    category: str | None = None,
+    categories: list | None = None,
+    source_title: str = "",
+    source_kind: str | None = None,
+    layout_hint: str | None = None,
 ) -> Path:
-    """Cut [start, end] from video_path and encode a 9:16 H.264/AAC Instagram Reel."""
+    """Cut [start, end] from video_path and encode a 9:16 H.264/AAC Reel.
+
+    ``mode="auto"`` (default) resolves via
+    :func:`src.reference_style.decide_layout`: split only for a corner
+    facecam over gameplay, otherwise a single full-screen frame.
+    ``fullscreen``/``split``/``blur``/``crop`` are manual overrides.
+    """
     ffmpeg = require_binary("ffmpeg")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     duration = max(1.0, end - start)
+    mode = decide_layout(mode, facecam, category=category,
+                         categories=categories, title=source_title,
+                         source_kind=source_kind,
+                         layout_hint=layout_hint).layout
 
-    if mode == "split":
+    if mode == "fullscreen":
+        # Single full-screen frame, subject centred: no partition,
+        # no blur bands (IRL / no-facecam sources).
+        vf = fullscreen_filter(width, height)
+    elif mode == "split":
         # Reference style, flipped: gameplay panel directly over the
         # facecam panel, equal halves, no brand bar (reference_style.py).
         vf = split_filter(width, height, facecam)
     elif mode == "crop":
-        vf = (
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},setsar=1"
-        )
-    else:
+        vf = fullscreen_filter(width, height)
+    else:  # blur
         # Clean vertical layout: blurred full-frame background + sharp centered stream
         vf = (
             f"split=2[bg][fg];"
@@ -129,8 +148,12 @@ def build_review_queue(
     video_path: Path,
     windows: List[SpikeWindow],
     output_dir: Path,
-    mode: str = "split",
+    mode: str = "auto",
     facecam: str = "bottom-left",
+    category: str | None = None,
+    categories: list | None = None,
+    source_kind: str | None = None,
+    layout_hint: str | None = None,
     default_hashtags: str = "#clips #highlights",
     fused_by_id: Dict[str, Dict[str, Any]] | None = None,
     caption_cues: list | None = None,
@@ -159,7 +182,10 @@ def build_review_queue(
     ``caption_highlight=False`` turns the highlight off (plain
     phrases, no karaoke tags). Retention/topic fields in
     ``retention_by_id`` pass through to the queue unchanged, including
-    additive fields added later.
+    additive fields added later. Layout: ``mode="auto"`` resolves
+    split-vs-fullscreen via decide_layout (facecam/category/title
+    hints); each queue entry records ``layout_mode`` /
+    ``resolved_layout``, ``layout_requested`` and ``layout_reason``.
     """
     caption_highlight_color = normalise_highlight_colour(caption_highlight_color)
     # Karaoke sync guard: cues without word timings (platform SRT/VTT)
@@ -184,6 +210,11 @@ def build_review_queue(
             overlapping_ids = {id(c) for c in overlapping}
             caption_cues = ensured + [c for c in caption_cues
                                       if id(c) not in overlapping_ids]
+    decision = decide_layout(mode, facecam, category=category,
+                             categories=categories, title=source_title,
+                             source_kind=source_kind,
+                             layout_hint=layout_hint)
+    resolved_mode = decision.layout
     output_dir.mkdir(parents=True, exist_ok=True)
     queue: List[Dict[str, Any]] = []
 
@@ -207,15 +238,17 @@ def build_review_queue(
                     # reported it as the explicit fallback above.
                     allow_estimated_timings=bool(
                         timing_report.get("estimated_cue_count"))))
-        if mode == "split":
-            # No brand bar (removed 2026-12-23): only the coloured
-            # hook/topic title centred just above the panel seam.
+        if resolved_mode in ("split", "fullscreen"):
+            # Coloured hook/topic title: just above the seam when
+            # split, upper third when fullscreen (no seam there).
             hook = str(retention.get("hook_text") or "").strip()
             if hook:
-                ass_docs.append(hook_title_ass(hook))
+                ass_docs.append(hook_title_ass(hook, layout=resolved_mode))
         if motion in ("subtle", "bold") and build_motion_ass is not None:
             label = fused.get("priority_label") or (
-                "Volume spike" if getattr(window, "source", "chat") == "audio" else "Chat spike")
+                "Transcript moment"
+                if getattr(window, "source", "chat") == "transcript"
+                else "Chat spike")
             ass_docs.append(build_motion_ass(
                 peak_offset, duration,
                 spike_label=f"{window.multiplier}x {label.lower()}!",
@@ -234,7 +267,7 @@ def build_review_queue(
             output_path=out_file,
             start=window.clip_start,
             end=window.clip_end,
-            mode=mode,
+            mode=resolved_mode,
             facecam=facecam,
             extra_filters=extra_filters,
             ass_path=ass_path,
@@ -292,8 +325,13 @@ def build_review_queue(
                 "srt_filename": srt_name,
                 "vtt_filename": vtt_name,
                 "motion": motion,
-                "layout_mode": mode,
-                "facecam": facecam if parse_facecam(facecam) else "none (blurred fill fallback)",
+                "layout_mode": resolved_mode,
+                "resolved_layout": resolved_mode,
+                "layout_requested": decision.requested,
+                "layout_reason": decision.reason,
+                "facecam": (facecam if parse_facecam(facecam)
+                            else "none (blurred fill fallback)"
+                            if resolved_mode == "split" else "none"),
                 "caption_style": caption_style,
                 "duration": round(duration, 2),
                 # All retention fields pass through unchanged, including
@@ -304,6 +342,12 @@ def build_review_queue(
                 **{k: v for k, v in fused.items()
                    if k not in ("id", "peak_time", "clip_start", "clip_end",
                                 "source")},
+                # Layout truth last: spreads above must not overwrite it.
+                "layout_mode": resolved_mode,
+                "resolved_layout": resolved_mode,
+                "layout_requested": decision.requested,
+                "layout_reason": decision.reason,
+                "volume_score": 0.0,
             }
         )
 

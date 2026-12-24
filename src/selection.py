@@ -1,15 +1,16 @@
 """Retention-first candidate selection shared by the web UI and CLI.
 
-Tier priority (1 chat+volume > 2 chat > 3 volume) remains a signal
-inside the retention score, but the quality threshold vetoes every
-tier: a loud, speechless or production-talk moment is rejected even if
-it is the biggest spike in the stream.
+Candidates are chat spikes (tier 1, "Chat spike") plus, when a
+transcript exists, transcript/semantic moments (tier 2, "Transcript
+moment") -- the latter are also the only candidates when there is no
+chat replay. Volume/loudness is never a candidate source or a
+ranking signal (Tanishq, 2026-12-24). The retention quality
+threshold vetoes every tier: a speechless or production-talk moment
+is rejected however big its chat spike was.
 
-Pool fairness: :func:`allocate_candidate_pool` caps the candidate pool
-per tier with reserved slots, so a busy chat cannot fill the whole pool
-and starve tier-3 volume-only moments before they are ever scored.
-Callers should fuse *uncapped* and allocate, rather than capping fusion
-output tier-first.
+Pool fairness: :func:`allocate_candidate_pool` reserves slots for
+transcript moments so a busy chat cannot fill the whole pool and
+starve them before they are ever scored.
 
 Transcript coverage: when speech was only transcribed around some
 candidate windows (Whisper candidate transcription), pass
@@ -24,12 +25,11 @@ platform captions): speech quality cannot be verified, so nothing is
 vetoed on speech grounds. A window that *was* covered and contains
 only music/silence is still vetoed -- that is evidence, not absence.
 
-Signal fairness: a signal that was available for the job but did not
-spike at a candidate scores 0 for every candidate type, transcript
-proposals included; a signal unavailable for the whole job is imputed
-neutrally inside the retention score (see ``src.retention``). Pass
-``volume_available`` when audio was analysed even if no volume spike
-was found; by default it is inferred from the fused signals/source.
+Signal fairness: chat that was available for the job but did not
+spike at a candidate scores 0 there, transcript proposals included;
+chat unavailable for the whole job is imputed neutrally inside the
+retention score (see ``src.retention``). ``volume_available`` is a
+deprecated no-op kept for API compatibility.
 """
 
 from __future__ import annotations
@@ -61,14 +61,25 @@ _RETENTION_FIELDS = (
 
 RETENTION_FIELDS = _RETENTION_FIELDS
 
-_PRIORITY_LABELS = {1: "Chat + volume", 2: "Chat only", 3: "Volume only"}
+_PRIORITY_LABELS = {1: "Chat spike", 2: "Transcript moment"}
 
 
 def _tier_of(win: SpikeWindow, fused: Dict[str, Any]) -> int:
-    tier = fused.get("tier")
-    if tier in (1, 2, 3):
-        return int(tier)
-    return 3 if getattr(win, "source", "chat") in ("audio", "transcript") else 2
+    """1 = chat spike, 2 = transcript/semantic moment.
+
+    Legacy fused dicts (tier 3 / volume signals / audio source, from
+    before 2026-12-24) normalise to tier 2: such a window, if a caller
+    still hands one in, is scored on its transcript alone -- its
+    loudness earns nothing.
+    """
+    signals = fused.get("signals") or []
+    if "chat" in signals:
+        return 1
+    if signals or fused.get("tier") in (2, 3):
+        return 2
+    if fused.get("tier") == 1:
+        return 1
+    return 2 if getattr(win, "source", "chat") in ("audio", "transcript") else 1
 
 
 def allocate_candidate_pool(
@@ -77,13 +88,12 @@ def allocate_candidate_pool(
         pool_size: int) -> List[SpikeWindow]:
     """Cap ``windows`` to ``pool_size`` with per-tier reserved slots.
 
-    Input order is the within-tier ranking (fusion order). Tier 2 and
-    tier 3 each reserve a quarter of the pool (when present), tier 1
-    takes the rest of the first pass, and any slots left unused by a
-    tier are filled in strict tier order 1 > 2 > 3. So 20 chat spikes
-    plus volume-only moments in a pool of 20 yield 15 chat + 5
-    volume-only instead of starving tier 3 entirely, while tier
-    priority still decides the fill.
+    Input order is the within-tier ranking (fusion order). Transcript
+    moments (tier 2) reserve a quarter of the pool when present, chat
+    spikes (tier 1) take the rest of the first pass, and unused slots
+    fill in tier order. So 20 chat spikes plus transcript moments in
+    a pool of 20 yield 15 chat + 5 transcript instead of starving the
+    semantic candidates entirely.
     """
     pool_size = int(pool_size)
     windows = list(windows or [])
@@ -91,25 +101,22 @@ def allocate_candidate_pool(
         return []
     if len(windows) <= pool_size:
         return windows
-    by_tier: Dict[int, List[SpikeWindow]] = {1: [], 2: [], 3: []}
+    by_tier: Dict[int, List[SpikeWindow]] = {1: [], 2: []}
     for win in windows:
         by_tier[_tier_of(win, fused_by_id.get(win.id, {}))].append(win)
     reserve = max(1, pool_size // 4)
     quotas = {
-        1: max(0, pool_size
-               - (reserve if by_tier[2] else 0)
-               - (reserve if by_tier[3] else 0)),
+        1: max(0, pool_size - (reserve if by_tier[2] else 0)),
         2: reserve if by_tier[2] else 0,
-        3: reserve if by_tier[3] else 0,
     }
     selected_ids = set()
     selected: List[SpikeWindow] = []
-    for tier in (1, 2, 3):
+    for tier in (1, 2):
         for win in by_tier[tier][:quotas[tier]]:
             selected.append(win)
             selected_ids.add(win.id)
     # Fill unused slots in tier-priority order.
-    for tier in (1, 2, 3):
+    for tier in (1, 2):
         for win in by_tier[tier]:
             if len(selected) >= pool_size:
                 break
@@ -200,7 +207,7 @@ def evaluate_candidates(windows: List[SpikeWindow],
     transcript only covers candidate windows; ``None`` means the
     transcript covers the whole VOD (platform captions). Candidates
     outside coverage are retention-unverified, never low-speech vetoed.
-    ``pool_size``: cap the incoming spike pool with per-tier allocation
+    ``pool_size``: cap the incoming candidate pool with per-tier allocation
     (see :func:`allocate_candidate_pool`); pass uncapped fusion output
     with this set, or allocate before calling.
     """
@@ -237,7 +244,7 @@ def evaluate_candidates(windows: List[SpikeWindow],
             )
             pool.append(win)
             fused_by_id[win.id] = {
-                "signals": [], "tier": 3,
+                "signals": [], "tier": 2,
                 "priority_label": "Transcript moment",
                 "chat_score": 0.0, "volume_score": 0.0,
                 "combined_score": 0.0, "audio_peak_time": None,
@@ -266,7 +273,7 @@ def evaluate_candidates(windows: List[SpikeWindow],
             note = ("Speech and hook quality were not verified because no "
                     "transcript was available for this video, so the "
                     "retention bar did not reject these clips. They are "
-                    "ranked by chat/volume signals only; enable platform "
+                    "ranked by chat signal only; enable platform "
                     "captions or Whisper captions for retention scoring.")
         else:
             reason = "no_speech_in_transcript"
@@ -274,7 +281,7 @@ def evaluate_candidates(windows: List[SpikeWindow],
                     "the available captions contain no spoken words "
                     "(only markers such as [music]), so the retention "
                     "bar did not reject these clips. They are ranked by "
-                    "chat/volume signals only; Whisper captions would "
+                    "chat signal only; Whisper captions would "
                     "enable retention scoring.")
         pool_order = {win.id: index for index, win in enumerate(pool)}
         ranked = sorted(
@@ -294,10 +301,8 @@ def evaluate_candidates(windows: List[SpikeWindow],
                     "id": win.id, "peak_time": win.peak_time,
                     "clip_start": win.clip_start, "clip_end": win.clip_end,
                     "tier": tier,
-                    "priority_label": fused_by_id.get(win.id, {}).get(
-                        "priority_label") or _PRIORITY_LABELS[tier],
-                    "source": fused_by_id.get(win.id, {}).get(
-                        "source", getattr(win, "source", "chat")),
+                    "priority_label": _PRIORITY_LABELS[tier],
+                    "source": ("chat" if tier == 1 else "transcript"),
                     **_unverified_data(threshold, reason, note),
                     "selection_status": "near_duplicate",
                     "rejection_reasons": [
@@ -315,10 +320,7 @@ def evaluate_candidates(windows: List[SpikeWindow],
         }
         return selected, retention_by_id, rejected, note
 
-    if volume_available is None:
-        volume_available = source == "audio" or any(
-            "volume" in (fused_by_id.get(w.id, {}).get("signals") or [])
-            for w in pool)
+    # volume_available: deprecated no-op (loudness is not a signal).
     chat_available = source == "chat"
 
     scored = []       # (win, tier, data) verified
@@ -355,27 +357,29 @@ def evaluate_candidates(windows: List[SpikeWindow],
             chat_multiplier = 0.0  # chat existed and did not spike here
         else:
             chat_multiplier = None  # no chat replay: signal unavailable
-        if "volume" in signals:
-            volume_multiplier: Optional[float] = float(
-                fused.get("volume_score") or win.multiplier)
-        elif volume_available:
-            # Audio was analysed and did not spike here -- for every
-            # candidate type, transcript proposals included. Previously
-            # transcript proposals got this signal renormalised away
-            # while chat-only candidates scored 0 for it.
-            volume_multiplier = 0.0
-        else:
-            volume_multiplier = None
         result = score_candidate(
             start=win.clip_start, end=win.clip_end, peak_time=win.peak_time,
             cues=prepared, tier=tier, chat_multiplier=chat_multiplier,
-            volume_multiplier=volume_multiplier,
             # Sample chat only corroborates an actual chat spike.
             sample_messages=(list(getattr(win, "sample_messages", []) or [])
                              if "chat" in signals else []),
             threshold=threshold)
         data = result.to_dict()
         data["window_refinement"] = refinement
+        if getattr(result, "retention_unverified", False):
+            # [music]-only caption fallback from score_candidate: not a
+            # verified pass. Route to the unverified list with no score,
+            # ranked by tier, honestly labelled.
+            note = (data.get("context_reason")
+                    or _UNVERIFIED_REASONS["no_speech_in_transcript"])
+            unverified.append((win, tier, {
+                **_unverified_data(
+                    threshold, "no_speech_in_transcript", note),
+                "window_refinement": refinement,
+                "context_reason": note,
+                "missing_signals": data.get("missing_signals", []),
+            }))
+            continue
         data["retention_unverified"] = False
         data["retention_unverified_reason"] = None
         data["retention_unverified_code"] = None
@@ -443,9 +447,8 @@ def evaluate_candidates(windows: List[SpikeWindow],
             "id": win.id, "peak_time": win.peak_time,
             "clip_start": win.clip_start, "clip_end": win.clip_end,
             "tier": tier,
-            "priority_label": fused.get("priority_label") or
-            _PRIORITY_LABELS[tier],
-            "source": fused.get("source", getattr(win, "source", "chat")),
+            "priority_label": _PRIORITY_LABELS[tier],
+            "source": ("chat" if tier == 1 else "transcript"),
             # All retention fields incl. topic/context + future
             # additive fields, unchanged -- no whitelist to update.
             **data,
@@ -490,13 +493,13 @@ def evaluate_candidates(windows: List[SpikeWindow],
     if unverified_selected:
         note_parts.append(
             f"{len(unverified_selected)} selected clip(s) are "
-            "retention-unverified because speech around them was not "
-            "transcribed")
+            "retention-unverified because speech around them could not "
+            "be verified from captions")
     if unverified_overflow:
         note_parts.append(
             f"{len(unverified_overflow)} candidate(s) could not be "
-            "retention-verified because speech around them was not "
-            "transcribed")
+            "retention-verified because speech around them could not "
+            "be verified from captions")
     if selected_items or unverified_selected:
         note = ("; ".join(note_parts) + ". See rejected moments for why."
                 if note_parts else None)
@@ -505,7 +508,7 @@ def evaluate_candidates(windows: List[SpikeWindow],
             "No moment in this stream passed the retention bar "
             f"(score {threshold:g}/100 with real speech and a hook), so no "
             "clips were cut rather than outputting weak ones. This usually "
-            "means the loud/chat-spiky moments were music, shouting with no "
+            "means the chat-spiky moments were music, shouting with no "
             "setup or payoff, or production talk. Try a VOD with chat "
             "replay and more talking/story moments, or lower the retention "
             "threshold in settings if you want the best available anyway.")

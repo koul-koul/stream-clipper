@@ -27,6 +27,23 @@ def _spiky_chat(path: Path) -> Path:
     return path
 
 
+def _story_captions(path: Path) -> Path:
+    path.write_text(
+        "1\n00:00:08,000 --> 00:00:11,000\n"
+        "Wait, hold on, watch what happens next.\n\n"
+        "2\n00:00:11,000 --> 00:00:14,000\n"
+        "I told everyone this shot was impossible.\n\n"
+        "3\n00:00:14,000 --> 00:00:17,000\n"
+        "Oh my god, did that really just happen?\n\n"
+        "4\n00:00:17,000 --> 00:00:20,000\n"
+        "Everyone is laughing, that was the craziest play!\n\n"
+        "5\n00:00:20,000 --> 00:00:23,000\n"
+        "That is why you never give up in this game.\n\n"
+        "6\n00:00:23,000 --> 00:00:26,000\n"
+        "I still cannot believe we actually won that.\n")
+    return path
+
+
 def _fake_cut(video_path, output_path, start, end, mode="blur", **kwargs):
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,15 +115,11 @@ class WebAppTestCase(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"job {job_id} did not finish")
 
-    def patched_pipeline(self, download, audio_result=None):
-        if audio_result is None:
-            audio_result = ([], [{"t": 0.0, "db": -30.0}, {"t": 18.0, "db": -12.0}])
+    def patched_pipeline(self, download):
         return (
             mock.patch.object(webapp, "download_stream_chat_and_captions", side_effect=download),
             mock.patch.object(webapp, "get_video_duration", return_value=65.0),
             mock.patch.object(clipper, "cut_vertical_reel", side_effect=_fake_cut),
-            mock.patch.object(webapp, "detect_audio_energy_spikes_with_timeline",
-                              return_value=audio_result),
             # Deterministic "no transcript" path: when faster-whisper happens
             # to be installed, unmocked candidate transcription downloads a
             # model and these jobs time out instead of exercising the
@@ -169,9 +182,8 @@ class TestValidation(WebAppTestCase):
             ({"type": "demo", "settings": {"min_msgs": 2.5}}, "min_msgs"),
             ({"type": "demo", "settings": {"before": 0, "after": 0}}, "before"),
             ({"type": "demo", "settings": {"max_height": 99999}}, "max_height"),
-            ({"type": "demo", "settings": {"require_both_signals": "yes"}}, "require_both_signals"),
-            ({"type": "demo", "settings": {"volume_sensitivity": 0.5}}, "volume_sensitivity"),
-            ({"type": "demo", "settings": {"volume_sensitivity": 99}}, "volume_sensitivity"),
+            ({"type": "demo", "settings": {"facecam": "middle"}}, "facecam"),
+            ({"type": "demo", "settings": {"layout": "zoom"}}, "mode"),
             ({"type": "demo", "settings": "fast"}, "settings"),
         ]
         for body, needle in cases:
@@ -195,8 +207,22 @@ class TestValidation(WebAppTestCase):
         settings = webapp.validate_settings(
             {"captions": "whisper", "caption_style": "minimal", "motion": "off"})
         self.assertEqual(settings["captions"], "whisper")
-        self.assertFalse(webapp.validate_settings({})["require_both_signals"])
-        self.assertEqual(webapp.validate_settings({})["volume_sensitivity"], 1.5)
+        defaults = webapp.validate_settings({})
+        self.assertEqual(defaults["mode"], "auto")
+        self.assertEqual(defaults["facecam"], "bottom-left")
+        self.assertNotIn("require_both_signals", defaults)
+        self.assertNotIn("volume_sensitivity", defaults)
+        # Legacy volume settings are accepted harmlessly and ignored.
+        legacy = webapp.validate_settings(
+            {"require_both_signals": True, "volume_sensitivity": 9,
+             "mode": "fullscreen", "facecam": "none"})
+        self.assertEqual(legacy["mode"], "fullscreen")
+        self.assertEqual(legacy["facecam"], "none")
+        self.assertNotIn("require_both_signals", legacy)
+        self.assertNotIn("volume_sensitivity", legacy)
+        # "layout" alias for mode.
+        self.assertEqual(
+            webapp.validate_settings({"layout": "split"})["mode"], "split")
 
 
 class TestJobLifecycle(WebAppTestCase):
@@ -245,18 +271,24 @@ class TestJobLifecycle(WebAppTestCase):
         self.assertTrue(job["timeline"])
         self.assertEqual(len(job["clips"]), len(job["spikes"]))
 
-        # Dual timelines + fused signal metadata (tier 2 chat-only here).
-        self.assertEqual(job["audio_timeline"],
-                         [{"t": 0.0, "db": -30.0}, {"t": 18.0, "db": -12.0}])
+        # Chat-only timeline + single chat tier; auto layout resolved
+        # to split (corner facecam over gameplay by default).
+        self.assertNotIn("audio_timeline", job)
         self.assertEqual(job["spikes"][0]["signals"], ["chat"])
-        self.assertEqual(job["spikes"][0]["tier"], 2)
-        self.assertEqual(job["spikes"][0]["priority_label"], "Chat only")
+        self.assertEqual(job["spikes"][0]["tier"], 1)
+        self.assertEqual(job["spikes"][0]["priority_label"], "Chat spike")
+        self.assertEqual(job["layout_requested"], "auto")
+        self.assertEqual(job["resolved_layout"], "split")
+        self.assertTrue(job["layout_reason"])
         self.assertEqual(job["spikes"][0]["chat_score"], job["spikes"][0]["multiplier"])
         self.assertEqual(job["spikes"][0]["volume_score"], 0.0)
         self.assertEqual(job["spikes"][0]["combined_score"],
                          job["spikes"][0]["chat_score"])
 
         clip = job["clips"][0]
+        self.assertEqual(clip["resolved_layout"], "split")
+        self.assertEqual(clip["layout_mode"], "split")
+        self.assertTrue(clip["layout_reason"])
         self.assertEqual(clip["source"], "chat")
         self.assertEqual(clip["signals"], ["chat"])
         self.assertEqual(clip["combined_score"], clip["chat_score"])
@@ -300,23 +332,51 @@ class TestJobLifecycle(WebAppTestCase):
             "POST", f"/api/jobs/{job['id']}/publish-dry-run", {"clip_id": "nope"})
         self.assertEqual(status, 404)
 
-    def test_audio_fallback_is_labelled_audio_never_chat(self):
+    def test_no_chat_transcript_moments_are_clipped(self):
+        # No chat replay, but platform captions exist: candidates come
+        # from the transcript, labelled transcript -- never audio/chat.
         def download(url, work_dir, max_height):
             work_dir.mkdir(parents=True, exist_ok=True)
             video = work_dir / "vid.mp4"
             video.write_bytes(b"fake")
-            return video, None, None  # no chat replay, no platform captions
+            return video, None, _story_captions(work_dir / "vid.en.srt")
 
-        audio_window = SpikeWindow(
-            id="audio-001-30s", peak_time=30.0, clip_start=20.0, clip_end=40.0,
-            peak_rate_per_sec=-10.0, baseline_rate_per_sec=-30.0, multiplier=10.0,
-            message_count=0,
-            sample_messages=["Audio peak (-10.0 dB vs -30.0 dB median)"],
-            source="audio",
-        )
-        patchers = self.patched_pipeline(
-            download,
-            audio_result=([audio_window], [{"t": 30.0, "db": -10.0}]))
+        patchers = self.patched_pipeline(download)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+
+        status, data, _ = self.request("POST", "/api/jobs", {
+            "type": "url", "url": "https://vimeo.com/123456789",
+            "settings": {"mode": "auto", "facecam": "none"}})
+        self.assertEqual(status, 201)
+        job = self.wait_job(data["id"])
+        self.assertEqual(job["status"], "done", job)
+        self.assertEqual(job["source"], "transcript")
+        self.assertTrue(job["clips"], job)
+        clip = job["clips"][0]
+        self.assertEqual(clip["source"], "transcript")
+        self.assertEqual(clip["signals"], [])
+        self.assertEqual(clip["tier"], 2)
+        self.assertEqual(clip["priority_label"], "Transcript moment")
+        self.assertEqual(clip["volume_score"], 0.0)
+        self.assertEqual(clip["chat_score"], 0.0)
+        # Auto + facecam=none -> single full-screen, recorded on job+clip.
+        self.assertEqual(job["resolved_layout"], "fullscreen")
+        self.assertEqual(clip["resolved_layout"], "fullscreen")
+        self.assertIn("no facecam", clip["layout_reason"])
+        self.assertNotIn("chat spike", clip["caption"])
+
+    def test_no_chat_no_transcript_cuts_nothing_not_loudest(self):
+        # Neither chat replay nor captions: honest no-clips. The
+        # loudest moments are never cut as a fallback.
+        def download(url, work_dir, max_height):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            video = work_dir / "vid.mp4"
+            video.write_bytes(b"fake")
+            return video, None, None
+
+        patchers = self.patched_pipeline(download)
         for p in patchers:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in patchers])
@@ -326,37 +386,27 @@ class TestJobLifecycle(WebAppTestCase):
         self.assertEqual(status, 201)
         job = self.wait_job(data["id"])
         self.assertEqual(job["status"], "done", job)
-        self.assertEqual(job["source"], "audio")
-        self.assertFalse(job["platform_captions"])
-        clip = job["clips"][0]
-        self.assertEqual(clip["source"], "audio")
-        self.assertNotIn("audio peak (", clip["caption"])
-        self.assertNotIn("chat spike", clip["caption"])
-        self.assertEqual(job["timeline"], [{"t": 30.0, "count": 10.0}])
-        self.assertEqual(job["audio_timeline"], [{"t": 30.0, "db": -10.0}])
-        self.assertEqual(clip["signals"], ["volume"])
-        self.assertEqual(clip["tier"], 3)
-        self.assertEqual(clip["priority_label"], "Volume only")
-        self.assertEqual(clip["volume_score"], 10.0)
-        self.assertEqual(clip["chat_score"], 0.0)
-        self.assertEqual(clip["combined_score"], 10.0)
+        self.assertEqual(job["source"], "transcript")
+        self.assertEqual(job["clips"], [])
+        self.assertEqual(job["spikes"], [])
+        self.assertEqual(job["retention_outcome"], "no_candidates")
+        self.assertIn("loudness is not used", job["message"].lower())
+        self.assertIn("no chat replay", job["message"].lower())
 
-    def test_chat_present_no_chat_spikes_volume_fills_tier3(self):
+    def test_chat_present_no_chat_spikes_transcript_rescues(self):
+        # Chat loaded but nothing spiked; a transcript story can still
+        # be clipped, labelled transcript (volume never fills slots).
         def download(url, work_dir, max_height):
             work_dir.mkdir(parents=True, exist_ok=True)
             video = work_dir / "vid.mp4"
             video.write_bytes(b"fake")
             chat = work_dir / "vid.chat.json"
             chat.write_text(json.dumps(
-                [{"time": float(t * 6), "user": "v", "message": "hi"} for t in range(10)]))
-            return video, chat, None
+                [{"time": float(t * 6), "user": "v", "message": "hi"}
+                 for t in range(10)]))
+            return video, chat, _story_captions(work_dir / "vid.en.srt")
 
-        loud = SpikeWindow(
-            id="audio-001-30s", peak_time=30.0, clip_start=20.0, clip_end=40.0,
-            peak_rate_per_sec=-8.0, baseline_rate_per_sec=-30.0, multiplier=12.0,
-            message_count=0, sample_messages=["Audio peak"], source="audio")
-        patchers = self.patched_pipeline(
-            download, audio_result=([loud], [{"t": 30.0, "db": -8.0}]))
+        patchers = self.patched_pipeline(download)
         for p in patchers:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in patchers])
@@ -366,14 +416,12 @@ class TestJobLifecycle(WebAppTestCase):
         job = self.wait_job(data["id"])
         self.assertEqual(job["status"], "done", job)
         self.assertEqual(job["source"], "chat")  # chat was loaded
-        # Priority tiers: no chat spikes, so the volume spike fills tier 3,
-        # clearly labelled volume-only / audio, never as a chat spike.
-        self.assertEqual(len(job["clips"]), 1)
-        self.assertEqual(job["clips"][0]["tier"], 3)
-        self.assertEqual(job["clips"][0]["priority_label"], "Volume only")
-        self.assertEqual(job["clips"][0]["source"], "audio")
-        self.assertNotIn("chat spike", job["clips"][0]["caption"])
-        self.assertEqual(job["audio_timeline"], [{"t": 30.0, "db": -8.0}])
+        self.assertTrue(job["clips"], job)
+        self.assertEqual(job["clips"][0]["tier"], 2)
+        self.assertEqual(job["clips"][0]["priority_label"],
+                         "Transcript moment")
+        self.assertEqual(job["clips"][0]["source"], "transcript")
+        self.assertEqual(job["clips"][0]["volume_score"], 0.0)
 
     def test_demo_job(self):
         def fake_demo(demo_dir):
@@ -386,8 +434,6 @@ class TestJobLifecycle(WebAppTestCase):
             mock.patch.object(webapp, "create_synthetic_demo_assets", side_effect=fake_demo),
             mock.patch.object(webapp, "get_video_duration", return_value=65.0),
             mock.patch.object(clipper, "cut_vertical_reel", side_effect=_fake_cut),
-            mock.patch.object(webapp, "detect_audio_energy_spikes_with_timeline",
-                              return_value=([], [{"t": 0.0, "db": -20.0}])),
         )
         for p in patchers:
             p.start()
@@ -421,40 +467,32 @@ class TestJobLifecycle(WebAppTestCase):
         self.assertNotIn("SECRET123", json.dumps(job))
 
 
-def _audio_window():
-    return SpikeWindow(
-        id="audio-001-30s", peak_time=30.0, clip_start=20.0, clip_end=40.0,
-        peak_rate_per_sec=-10.0, baseline_rate_per_sec=-30.0, multiplier=10.0,
-        message_count=0, sample_messages=["Audio peak"], source="audio")
-
 
 class TestRetentionHonesty(WebAppTestCase):
-    """Retention bar / strict mode must behave the way the UI describes."""
+    """Retention bar must behave the way the UI describes."""
 
-    def _run_audio_job(self, settings):
+    def _run_chat_job(self, settings):
         def download(url, work_dir, max_height):
             work_dir.mkdir(parents=True, exist_ok=True)
             video = work_dir / "vid.mp4"
             video.write_bytes(b"fake")
-            return video, None, None  # no chat replay, no platform captions
+            return video, _spiky_chat(work_dir / "vid.chat.json"), None
 
-        patchers = self.patched_pipeline(
-            download, audio_result=([_audio_window()],
-                                    [{"t": 30.0, "db": -10.0}]))
+        patchers = self.patched_pipeline(download)
         for p in patchers:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in patchers])
         status, data, _ = self.request("POST", "/api/jobs", {
-            "type": "url", "url": "https://vimeo.com/123456789",
+            "type": "url", "url": "https://www.youtube.com/watch?v=vid",
             "settings": settings})
         self.assertEqual(status, 201)
         return self.wait_job(data["id"])
 
     def test_no_transcript_clips_are_labelled_unverified_not_passed(self):
         # Subtitles off => no transcript => the bar cannot reject anything.
-        job = self._run_audio_job({"captions": "off", "retention_threshold": 100})
+        job = self._run_chat_job({"captions": "off", "retention_threshold": 100})
         self.assertEqual(job["status"], "done", job)
-        self.assertEqual(len(job["clips"]), 1)  # cut despite threshold 100
+        self.assertTrue(job["clips"])  # cut despite threshold 100
         self.assertTrue(job["retention_unverified"])
         self.assertEqual(job["retention_outcome"], "unverified")
         self.assertTrue(job["clips"][0]["retention_unverified"])
@@ -463,17 +501,18 @@ class TestRetentionHonesty(WebAppTestCase):
         self.assertNotIn("passed the retention bar", job["message"])
         self.assertIn("not verified", job["quality_note"])
 
-    def test_strict_mode_honoured_in_audio_fallback(self):
-        job = self._run_audio_job({"require_both_signals": True})
+    def test_legacy_volume_settings_ignored(self):
+        # Old clients sending volume settings get normal chat clips;
+        # the keys are not echoed back in settings.
+        job = self._run_chat_job(
+            {"captions": "off", "require_both_signals": True,
+             "volume_sensitivity": 9})
         self.assertEqual(job["status"], "done", job)
-        self.assertEqual(job["source"], "audio")
-        self.assertEqual(job["clips"], [])
-        self.assertEqual(job["spikes"], [])
-        self.assertEqual(job["retention_outcome"], "strict_no_chat")
-        self.assertIn("volume must match chat", job["quality_note"])
-        self.assertIn("Turn strict mode off", job["quality_note"])
-        # The excluded peak is still visible on the timeline.
-        self.assertEqual(job["timeline"], [{"t": 30.0, "count": 10.0}])
+        self.assertEqual(job["source"], "chat")
+        self.assertTrue(job["clips"])
+        self.assertNotIn("require_both_signals", job["settings"])
+        self.assertNotIn("volume_sensitivity", job["settings"])
+        self.assertNotIn("strict_volume_match", job)
 
     def test_no_spikes_is_not_labelled_retention_rejection(self):
         def download(url, work_dir, max_height):
@@ -486,7 +525,7 @@ class TestRetentionHonesty(WebAppTestCase):
                  for t in range(10)]))
             return video, chat, None
 
-        patchers = self.patched_pipeline(download, audio_result=([], []))
+        patchers = self.patched_pipeline(download)
         for p in patchers:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in patchers])
@@ -530,12 +569,24 @@ class TestRetentionHonesty(WebAppTestCase):
         self.assertNotIn("rejected, however loud they are. Lower it only", html)
         self.assertIn("transcript",
                       html.split('id="set-retention-threshold"')[1][:600])
-        self.assertIn("no chat replay", html)  # strict-mode consequence
+        self.assertIn("Without chat replay", html)
+        # Layout controls: Auto default + Full-screen override + facecam
+        # (incl. none); no volume controls anywhere.
+        self.assertIn('id="mode-auto"', html)
+        self.assertIn('id="mode-fullscreen"', html)
+        self.assertIn('id="set-facecam"', html)
+        self.assertIn('value="none"', html)
+        self.assertNotIn("set-volume-sensitivity", html)
+        self.assertNotIn("set-require-both", html)
+        self.assertNotIn("volume_sensitivity", js)
+        self.assertNotIn("require_both_signals", js)
+        self.assertNotIn("audio_timeline", js)  # chat-only chart
+        self.assertIn("Chat spike", js)
+        self.assertIn("Transcript moment", js)
         # JS reads the unverified flag/outcome and never injects user data
         # as HTML.
         self.assertIn("retention_unverified", js)
         self.assertIn("retention_outcome", js)
-        self.assertIn("strict_no_chat", js)
         self.assertNotIn("innerHTML", js)
         # Mobile badges wrap/stack instead of overflowing the card.
         self.assertIn("flex-wrap: wrap", css.split(".clip-badges {")[1][:300])
@@ -564,11 +615,11 @@ class TestBackendFixPassContract(WebAppTestCase):
 
     def test_transcribe_whole_pool_not_first_twenty(self):
         windows = [SpikeWindow(
-            id=f"audio-{i:03d}-{i * 100}s", peak_time=float(i * 100),
+            id=f"clip-{i:03d}-{i * 100}s", peak_time=float(i * 100),
             clip_start=float(i * 100 - 10), clip_end=float(i * 100 + 10),
             peak_rate_per_sec=-10.0, baseline_rate_per_sec=-30.0,
             multiplier=5.0, message_count=0, sample_messages=[],
-            source="audio") for i in range(1, 41)]  # 40-candidate pool
+            source="chat") for i in range(1, 41)]  # 40-candidate pool
         captured = {}
 
         def fake_transcribe(video_path, spans):
@@ -587,21 +638,19 @@ class TestBackendFixPassContract(WebAppTestCase):
         self.assertEqual(cues, [])
         self.assertEqual(status, "whisper")  # heard silence = evidence
 
-    def test_unverified_reason_and_strict_fields_in_payload(self):
-        # Reuse the audio-fallback shape: no chat, no captions.
+    def test_unverified_reason_fields_in_payload(self):
+        # Chat spikes, captions off: retention unverified, honestly.
         def download(url, work_dir, max_height):
             work_dir.mkdir(parents=True, exist_ok=True)
             video = work_dir / "vid.mp4"
             video.write_bytes(b"fake")
-            return video, None, None
-        patchers = self.patched_pipeline(
-            download, audio_result=([_audio_window()],
-                                    [{"t": 30.0, "db": -10.0}]))
+            return video, _spiky_chat(work_dir / "vid.chat.json"), None
+        patchers = self.patched_pipeline(download)
         for p in patchers:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in patchers])
         status, data, _ = self.request("POST", "/api/jobs", {
-            "type": "url", "url": "https://vimeo.com/123456789",
+            "type": "url", "url": "https://www.youtube.com/watch?v=vid",
             "settings": {"captions": "off",
                          "caption_highlight_color": "#112233"}})
         self.assertEqual(status, 201)
@@ -609,8 +658,8 @@ class TestBackendFixPassContract(WebAppTestCase):
         self.assertTrue(job["retention_unverified"])
         self.assertIn("retention bar did not reject",
                       job["retention_unverified_reason"])
-        self.assertFalse(job["strict_volume_match"])
-        self.assertIsNone(job["strict_volume_match_note"])
+        self.assertNotIn("strict_volume_match", job)
+        self.assertEqual(job["resolved_layout"], "split")
         clip = job["clips"][0]
         self.assertTrue(clip["retention_unverified"])
         self.assertIn("retention bar did not reject",
@@ -624,31 +673,30 @@ class TestBackendFixPassContract(WebAppTestCase):
         self.assertEqual(clip["caption_highlight_color"], "#112233")
         self.assertEqual(job["settings"]["caption_highlight_color"], "#112233")
 
-    def test_strict_audio_fallback_payload_fields(self):
+    def test_manual_fullscreen_override_payload_fields(self):
         def download(url, work_dir, max_height):
             work_dir.mkdir(parents=True, exist_ok=True)
             video = work_dir / "vid.mp4"
             video.write_bytes(b"fake")
-            return video, None, None
-        patchers = self.patched_pipeline(
-            download, audio_result=([_audio_window()],
-                                    [{"t": 30.0, "db": -10.0}]))
+            return video, _spiky_chat(work_dir / "vid.chat.json"), None
+        patchers = self.patched_pipeline(download)
         for p in patchers:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in patchers])
         status, data, _ = self.request("POST", "/api/jobs", {
-            "type": "url", "url": "https://vimeo.com/123456789",
-            "settings": {"require_both_signals": True}})
+            "type": "url", "url": "https://www.youtube.com/watch?v=vid",
+            "settings": {"captions": "off", "mode": "fullscreen"}})
         job = self.wait_job(data["id"])
-        self.assertEqual(job["clips"], [])
-        self.assertTrue(job["strict_volume_match"])
-        self.assertIn("volume must match chat",
-                      job["strict_volume_match_note"])
-        self.assertFalse(job["retention_unverified"])
-        self.assertIsNone(job["retention_unverified_reason"])
+        self.assertTrue(job["clips"], job)
+        self.assertEqual(job["layout_requested"], "fullscreen")
+        self.assertEqual(job["resolved_layout"], "fullscreen")
+        self.assertIn("manual override", job["layout_reason"])
+        self.assertEqual(job["clips"][0]["resolved_layout"], "fullscreen")
 
 
-class TestAudioLabellingUnit(unittest.TestCase):
+class TestDeprecatedAudioDetectorAndTiers(unittest.TestCase):
+    # detect_audio_energy_spikes still exists for API compatibility but
+    # the pipeline never calls it (volume removed 2026-12-24).
     def test_detect_audio_energy_spikes_source_audio(self):
         lines = []
         for t in range(0, 60):
@@ -691,17 +739,22 @@ class TestAudioLabellingUnit(unittest.TestCase):
                 setattr(w, k, v)
             return w
         windows = [
-            win("vol", "audio", 99.0),
+            win("vol", "audio", 99.0),  # legacy loudness: earns nothing
             win("chat-weak", "chat", 3.0),
             win("both", "chat", 4.0, tier=1, signals=["chat", "volume"],
                 combined_score=50.0),
             win("chat-strong", "chat", 9.0),
+            win("story", "transcript", 1.0),
         ]
         ordered = [w.id for w in webapp._sort_windows(windows)]
-        self.assertEqual(ordered, ["both", "chat-strong", "chat-weak", "vol"])
+        self.assertEqual(ordered, ["chat-strong", "both", "chat-weak",
+                                   "vol", "story"])
         both = webapp._spike_dict(windows[2])
-        self.assertEqual((both["tier"], both["priority_label"], both["combined_score"]),
-                         (1, "Chat + volume", 50.0))
+        # Legacy volume signal normalised away; combined == chat score.
+        self.assertEqual(
+            (both["tier"], both["priority_label"], both["signals"],
+             both["volume_score"], both["combined_score"]),
+            (1, "Chat spike", ["chat"], 0.0, 4.0))
 
     def test_spike_window_defaults_to_chat(self):
         window = SpikeWindow(

@@ -8,8 +8,10 @@ Honest-coverage rules encoded here:
 - Twitch VODs: chat replay via the built-in GraphQL fetcher in
   fetch_stream.py -> ``chat_support="twitch_optional"`` (kept name).
 - Everything else (including Twitch clips, which carry no chat replay):
-  no chat replay -> ``chat_support="none_audio_fallback"``. Clips from those
-  sources must be labelled audio-based, never chat-based.
+  no chat replay -> ``chat_support="none_transcript_fallback"``.
+  Candidates then come from transcript/semantic moments when captions
+  exist; loudness/volume is never used (2026-12-24), so with neither
+  chat nor a transcript no clips are cut.
 - A live channel page (e.g. ``twitch.tv/<channel>``) is not a VOD: it is
   rejected with a clear "wait for the VOD" error.
 
@@ -25,11 +27,14 @@ from urllib.parse import urlparse
 
 CHAT_YOUTUBE_REPLAY = "youtube_replay"
 CHAT_TWITCH_OPTIONAL = "twitch_optional"
-CHAT_NONE_AUDIO_FALLBACK = "none_audio_fallback"
+CHAT_NONE_TRANSCRIPT_FALLBACK = "none_transcript_fallback"
+# Legacy alias (value updated: there is no audio fallback any more).
+CHAT_NONE_AUDIO_FALLBACK = CHAT_NONE_TRANSCRIPT_FALLBACK
 
 _AUDIO_NOTE = (
-    "No chat replay is available for this platform, so clips will be based "
-    "on audio-energy peaks (loud moments), not chat spikes."
+    "No chat replay is available for this platform, so clips can only "
+    "come from transcript moments when captions exist; loudness is "
+    "not used, so without a transcript no clips will be cut."
 )
 
 
@@ -37,7 +42,7 @@ _AUDIO_NOTE = (
 class PlatformInfo:
     platform: str  # e.g. "youtube", "twitch", "other", "invalid"
     display_name: str
-    chat_support: str  # youtube_replay | twitch_optional | none_audio_fallback
+    chat_support: str  # youtube_replay | twitch_optional | none_transcript_fallback
     is_live_channel: bool = False
     error: Optional[str] = None
     note: str = ""
@@ -145,7 +150,7 @@ def detect_platform(url: Any) -> PlatformInfo:
                     chat_support=CHAT_YOUTUBE_REPLAY,
                 )
             note = ("Chat replay will be used if this video has one (completed livestreams usually do); "
-                    "otherwise clips fall back to audio-energy peaks and are labelled audio-based.")
+                    "otherwise only transcript moments can be clipped (loudness is not used).")
             if segs[0] == "live":
                 note += " If the stream is still live, wait until it ends and use the VOD link."
             return PlatformInfo("youtube", "YouTube", CHAT_YOUTUBE_REPLAY, note=note, host=host)
@@ -160,8 +165,8 @@ def detect_platform(url: Any) -> PlatformInfo:
         if segs:
             return PlatformInfo(
                 "youtube", "YouTube", CHAT_YOUTUBE_REPLAY, host=host,
-                note=("Chat replay will be used if this video has one; otherwise clips fall back "
-                      "to audio-energy peaks and are labelled audio-based."),
+                note=("Chat replay will be used if this video has one; otherwise only "
+                      "transcript moments can be clipped (loudness is not used)."),
             )
         return _invalid("That youtu.be link is missing the video ID.", host=host,
                         platform="youtube", display_name="YouTube",
@@ -181,8 +186,8 @@ def detect_platform(url: Any) -> PlatformInfo:
             return PlatformInfo(
                 "twitch", "Twitch VOD", CHAT_TWITCH_OPTIONAL, host=host,
                 note=("Twitch chat replay is fetched automatically for VODs; if it "
-                      "cannot be retrieved, clips fall back to audio-energy peaks and "
-                      "are labelled audio-based."),
+                      "cannot be retrieved, only transcript moments can be clipped "
+                      "(loudness is not used)."),
             )
         if len(segs) >= 3 and segs[1] == "clip":
             return PlatformInfo(
@@ -298,4 +303,5 @@ __all__ = [
     "CHAT_YOUTUBE_REPLAY",
     "CHAT_TWITCH_OPTIONAL",
     "CHAT_NONE_AUDIO_FALLBACK",
+    "CHAT_NONE_TRANSCRIPT_FALLBACK",
 ]

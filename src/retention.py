@@ -12,22 +12,24 @@ or which fusion tier it came from.
 
 Scoring (each component 0-100, total 0-100)
 -------------------------------------------
-Weights: semantic 30, speech 20, story 20, chat 20, volume 10. Chat and
-volume are *signals only*: together they are 30% of the score, so they can
-lift a real moment but never manufacture one. When a signal is unavailable
-(``chat_multiplier``/``volume_multiplier`` is ``None``, e.g. no chat
-replay) it is imputed at a neutral-low 30 instead of scoring 0 or being
-renormalised away: renormalising gave candidates with *both* signals
-missing (transcript proposals) a free ride over spike candidates that had
-one real, possibly weak, signal. Imputation is even-handed -- every
-candidate in a job with no chat replay gets the same chat prior -- and a
-real spike (50+) still beats it. Tier adds only a small bonus (tier 1 +4,
-tier 2 +2, tier 3 +0); quality vetoes beat tier, always. A passing window
+Weights: semantic 35, speech 20, story 20, chat 25 (sum 100). Volume /
+loudness is not a signal at all (Tanishq, 2026-12-24): it neither
+creates, boosts nor ranks a candidate, and ``volume_multiplier`` is
+accepted only for API compatibility and ignored. Chat is a *signal
+only*: at 25% it can lift a real moment but never manufacture one.
+When chat is unavailable (``chat_multiplier`` is ``None``, e.g. no
+chat replay) it is imputed at a neutral-low 30 instead of scoring 0
+or being renormalised away: renormalising gave transcript proposals
+a free ride over spike candidates with one real, possibly weak,
+signal. Imputation is even-handed -- every candidate in a job with
+no chat replay gets the same chat prior -- and a real spike (50+)
+still beats it. Tier adds only a small bonus (tier 1 chat spike +4,
+tier 2 transcript moment +0); quality vetoes beat tier, always. A passing window
 is also guaranteed to be at least ``min_seconds`` long (15s by default)
 with a non-empty hook quote taken from inside the window.
 
 Hard vetoes (``passed`` is False and the total is capped below threshold,
-regardless of volume/chat/tier):
+regardless of chat/tier):
 
 * Low speech: fewer than 12 spoken words, or under 0.4 words/second,
   after deduping rolling auto-captions and excluding bracketed non-speech
@@ -67,8 +69,8 @@ Length is clamped to 15-45s where the speech allows it, and
 leading/trailing silence (cue gaps over ~1.2s at the edges) is trimmed
 rather than padded.
 
-:func:`propose_transcript_windows` is the transcript-first counterpart to
-loudness detection: it anchors candidate windows on semantically
+:func:`propose_transcript_windows` is the transcript-first candidate
+source (the no-chat-replay path): it anchors windows on semantically
 interesting cues (hooks, questions, money/numbers, laughter, conflict,
 ...) so quiet-but-interesting moments can be found at all, refines each
 window, and dedupes overlaps.
@@ -101,16 +103,18 @@ __all__ = [
 
 DEFAULT_THRESHOLD = 45.0
 
-# Component weights (percent). Chat/volume are signals only: 30% combined.
-_WEIGHTS = {"semantic": 30.0, "speech": 20.0, "story": 20.0,
-            "chat": 20.0, "volume": 10.0}
-_TIER_BONUS = {1: 4.0, 2: 2.0, 3: 0.0}
+# Component weights (percent, sum 100). No volume component: loudness
+# is not a signal (2026-12-24); its old 10 points went to semantic
+# (+5) and chat (+5). Chat alone is a signal only: 25%.
+_WEIGHTS = {"semantic": 35.0, "speech": 20.0, "story": 20.0,
+            "chat": 25.0}
+_TIER_BONUS = {1: 4.0, 2: 0.0, 3: 0.0}  # 3 = legacy callers only
 
 _MIN_WORDS = 12
 _MIN_WORDS_PER_SECOND = 0.4
 _MIN_SEMANTIC = 22.0
 _SILENCE_GAP = 1.2
-# Neutral-low prior for an unavailable chat/volume signal (see docstring).
+# Neutral-low prior for an unavailable chat signal (see docstring).
 _MISSING_SIGNAL_SCORE = 30.0
 _DEFAULT_MIN_SECONDS = 15.0
 
@@ -590,7 +594,7 @@ class RetentionScore:
 
     total: float = 0.0
     chat: float = 0.0
-    volume: float = 0.0
+    volume: float = 0.0  # deprecated field, always 0.0 (not scored)
     speech: float = 0.0
     semantic: float = 0.0
     story: float = 0.0
@@ -603,8 +607,8 @@ class RetentionScore:
     word_count: int = 0
     words_per_second: float = 0.0
     unique_ratio: float = 0.0
-    # Signals that were unavailable and imputed at the neutral prior
-    # (subset of ["chat", "volume"]); empty when both were real.
+    # ["chat"] when chat was unavailable and imputed at the neutral
+    # prior; empty when it was real. Volume is never listed.
     missing_signals: List[str] = field(default_factory=list)
     # Topic-context assessment (additive): what the clip is about, why
     # its boundaries do/don't give a cold viewer the full topic, and the
@@ -931,15 +935,6 @@ def _chat_score(multiplier: Optional[float],
     return _clamp(score)
 
 
-def _volume_score(multiplier: Optional[float]) -> float:
-    if multiplier is None:
-        return 0.0
-    m = float(multiplier)
-    if m <= 1.0:
-        return 0.0
-    # Same mapping as fusion.normalized_volume_strength: x2 -> 30,
-    # x3.16 (+10 dB) -> 50, x10 (+20 dB) -> 100.
-    return _clamp(100.0 * math.log10(m))
 
 
 def _hook_text(transcript: str, f: _TranscriptFeatures) -> str:
@@ -1309,7 +1304,7 @@ def _context_assessment(units: Sequence[Any], start: float, end: float,
 # ---------------------------------------------------------------------------
 
 def score_candidate(*, start: float, end: float, peak_time: float,
-                    cues: Any, tier: int = 3,
+                    cues: Any, tier: int = 2,
                     chat_multiplier: Optional[float] = None,
                     volume_multiplier: Optional[float] = None,
                     sample_messages: Sequence[str] = (),
@@ -1325,6 +1320,7 @@ def score_candidate(*, start: float, end: float, peak_time: float,
     for weights, missing-signal imputation and the hard vetoes. A pass
     guarantees ``end - start >= min_seconds`` and, unless
     ``require_hook`` is False, a non-empty hook quote.
+    ``volume_multiplier`` is a deprecated no-op: loudness is ignored.
     """
     start, end = float(start), float(end)
     duration = max(0.0, end - start)
@@ -1335,14 +1331,12 @@ def score_candidate(*, start: float, end: float, peak_time: float,
         # so retention cannot be verified. Vetoing every candidate would
         # punish a caption-track limitation; instead pass through as
         # unverified (like having no transcript) to be ranked by the
-        # chat/volume signals. A music window inside a transcript that
+        # a chat spike. A music window inside a transcript that
         # does contain speech still vetoes below.
-        missing = [name for name, mult in
-                   (("chat", chat_multiplier), ("volume", volume_multiplier))
-                   if mult is None]
+        missing = ["chat"] if chat_multiplier is None else []
         note = ("Captions contain only non-speech markers like [music] "
                 "— speech and hook quality are unverified, so this "
-                "candidate is ranked by chat/volume signals only")
+                "candidate is ranked by chat signal only")
         return RetentionScore(
             total=round(threshold, 2), passed=True, threshold=threshold,
             reasons=[note], missing_signals=missing,
@@ -1378,28 +1372,24 @@ def score_candidate(*, start: float, end: float, peak_time: float,
     # payoff/topic completion, and stay on one topic? Judged against
     # units around the window, folded into story, with an explicit
     # penalty so mid-sentence cuts and trailing drift cannot hide
-    # behind a loud/chatty spike.
+    # behind a chatty spike.
     context_units = prepared.sentences_overlapping(start - 90.0,
                                                    end + 90.0)
     context = _context_assessment(context_units, start, end)
     if word_count:
         story = _clamp(0.55 * story + 0.45 * context.score)
     chat = _chat_score(chat_multiplier, sample_messages)
-    volume = _volume_score(volume_multiplier)
+    volume = 0.0  # deprecated: loudness never scores (2026-12-24)
 
-    # Unavailable signals are imputed at a neutral-low prior, not
-    # renormalised away (which gave both-signals-missing transcript
-    # proposals a free ride) and not zeroed (which auto-failed
-    # volume-only jobs for missing chat replay).
+    # An unavailable chat signal is imputed at a neutral-low prior,
+    # not renormalised away (which gave transcript proposals a free
+    # ride) and not zeroed (which auto-failed no-chat-replay jobs).
     missing_signals: List[str] = []
     components = {"semantic": semantic, "speech": speech, "story": story,
-                  "chat": chat, "volume": volume}
+                  "chat": chat}
     if chat_multiplier is None:
         components["chat"] = _MISSING_SIGNAL_SCORE
         missing_signals.append("chat")
-    if volume_multiplier is None:
-        components["volume"] = _MISSING_SIGNAL_SCORE
-        missing_signals.append("volume")
     total = sum(components[name] * weight
                 for name, weight in _WEIGHTS.items()) / sum(_WEIGHTS.values())
     total += _TIER_BONUS.get(int(tier), 0.0)
@@ -1416,7 +1406,7 @@ def score_candidate(*, start: float, end: float, peak_time: float,
         cap = min(cap, threshold - 1.0) if threshold > 1.0 else cap
         veto_cap = cap if veto_cap is None else min(veto_cap, cap)
 
-    # --- Hard vetoes: quality beats loudness, chat and tier. ---
+    # --- Hard vetoes: quality beats chat and tier. ---
     if word_count < _MIN_WORDS or wps < _MIN_WORDS_PER_SECOND:
         veto(34.0,
              f"Only {word_count} spoken words in {duration:.0f}s "
@@ -1448,7 +1438,7 @@ def score_candidate(*, start: float, end: float, peak_time: float,
             f"({', '.join(repr(h) for h in f.production_hits[:2])})")
     if word_count >= _MIN_WORDS and semantic < _MIN_SEMANTIC:
         veto(40.0,
-             "Nothing semantically interesting is said — loudness alone "
+             "Nothing semantically interesting is said — a spike alone "
              "cannot carry this window")
     # Pass guarantees: a clip that passes is long enough to be a clip
     # and has a quotable hook from inside the window.
@@ -1489,10 +1479,6 @@ def score_candidate(*, start: float, end: float, peak_time: float,
         reasons.append(f"Topic context complete — {context.reason}")
     if chat_multiplier is not None and chat >= 50.0:
         reasons.append(f"Chat spike corroborates it (x{float(chat_multiplier):.1f})")
-    if volume_multiplier is not None and volume >= 50.0:
-        reasons.append(f"Volume spike corroborates it (x{float(volume_multiplier):.1f})")
-    if int(tier) == 1:
-        reasons.append("Tier 1: chat and volume spiked together")
 
     if not passed:
         if f.unique_ratio < 0.5 and word_count >= 12:
@@ -2379,7 +2365,7 @@ def propose_transcript_windows(cues: Any, *,
         if not (start <= peak <= end):
             continue
         scored = score_candidate(
-            start=start, end=end, peak_time=peak, cues=prepared, tier=3)
+            start=start, end=end, peak_time=peak, cues=prepared, tier=2)
         if scored.word_count < _MIN_WORDS:
             continue
         # Anchor interest breaks the dilution of a long window; topic

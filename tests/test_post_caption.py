@@ -26,7 +26,7 @@ class GenerateTests(unittest.TestCase):
     def test_transcript_quote_leads_hooks_and_caption(self):
         post = generate_post_caption(
             transcript="Wait, what are you doing? No no no, get out of there right now!",
-            tier=1, signals=["chat", "volume"], multiplier=4.2,
+            tier=1, signals=["chat"], multiplier=4.2,
             peak_time=754, source_title="Ranked grind with viewers",
             streamer="BenDaDonnn", platform="YouTube")
         self.assertGreaterEqual(len(post["hooks"]), 1)
@@ -47,7 +47,7 @@ class GenerateTests(unittest.TestCase):
 
     def test_no_transcript_falls_back_to_signals_honestly(self):
         post = generate_post_caption(
-            tier=3, signals=["volume"], multiplier=2.1, peak_time=65)
+            tier=2, signals=[], multiplier=1.0, peak_time=65)
         self.assertEqual(post["generated_from"], "signals")
         self.assertNotIn("audio peak", post["caption"])
         self.assertNotIn("chat spike", post["caption"])
@@ -56,14 +56,14 @@ class GenerateTests(unittest.TestCase):
     def test_chat_samples_used_when_no_transcript(self):
         post = generate_post_caption(
             sample_messages=["HE ACTUALLY DID IT", "clip it"],
-            tier=2, signals=["chat"], multiplier=3.0, peak_time=30)
+            tier=1, signals=["chat"], multiplier=3.0, peak_time=30)
         self.assertEqual(post["generated_from"], "chat")
         self.assertNotIn("chat spike", post["caption"])
 
     def test_caption_hook_inside_visible_prefix(self):
         post = generate_post_caption(
             transcript="Stop stop stop, look at the screen!",
-            tier=2, signals=["chat"], peak_time=9)
+            tier=1, signals=["chat"], peak_time=9)
         self.assertLessEqual(len(post["hooks"][0]["text"]), 125)
 
     def test_timestamp_format(self):

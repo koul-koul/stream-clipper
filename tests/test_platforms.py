@@ -54,7 +54,7 @@ class TestTwitch(unittest.TestCase):
             self.assertIsNone(info.error, url)
             self.assertEqual(info.platform, "twitch", url)
             # Honest: clips carry no chat replay -> audio fallback labelling.
-            self.assertEqual(info.chat_support, "none_audio_fallback", url)
+            self.assertEqual(info.chat_support, "none_transcript_fallback", url)
 
     def test_live_channel_is_clear_error(self):
         info = detect_platform("https://www.twitch.tv/somechannel")
@@ -67,7 +67,7 @@ class TestOtherPlatforms(unittest.TestCase):
     def test_kick_vod_and_channel(self):
         info = detect_platform("https://kick.com/chan/videos/550e8400-e29b-41d4-a716-446655440000")
         self.assertEqual((info.platform, info.error), ("kick", None))
-        self.assertEqual(info.chat_support, "none_audio_fallback")
+        self.assertEqual(info.chat_support, "none_transcript_fallback")
         live = detect_platform("https://kick.com/chan")
         self.assertTrue(live.is_live_channel)
         self.assertIsNotNone(live.error)
@@ -87,7 +87,7 @@ class TestOtherPlatforms(unittest.TestCase):
             info = detect_platform(url)
             self.assertEqual(info.platform, platform, url)
             self.assertIsNone(info.error, url)
-            self.assertEqual(info.chat_support, "none_audio_fallback", url)
+            self.assertEqual(info.chat_support, "none_transcript_fallback", url)
 
     def test_profile_pages_rejected(self):
         for url in (
@@ -102,7 +102,7 @@ class TestOtherPlatforms(unittest.TestCase):
         self.assertIsNone(info.error)
         self.assertEqual(info.platform, "other")
         self.assertIn("yt-dlp may support it", info.display_name)
-        self.assertEqual(info.chat_support, "none_audio_fallback")
+        self.assertEqual(info.chat_support, "none_transcript_fallback")
 
 
 class TestRejections(unittest.TestCase):

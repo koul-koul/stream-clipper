@@ -3,20 +3,23 @@
 **Turn long streams into watchable Instagram Reels — automatically.**
 
 Paste a Twitch or YouTube VOD link. Stream Clipper reads the chat replay,
-listens for volume spikes, transcribes the promising moments, and
-retention-scores every candidate on what is actually said — then cuts
-vertical 9:16 clips with topic-aware boundaries (never mid-sentence,
-never trailing off-topic) in the reference split-screen style:
-gameplay on the top half, streamer's face on the bottom half, panels
-meeting directly at the centre seam (no brand bar), with word-by-word
-yellow karaoke captions.
+transcribes the promising moments, and retention-scores every candidate
+on what is actually said — then cuts vertical 9:16 clips with
+topic-aware boundaries (never mid-sentence, never trailing off-topic)
+and word-by-word yellow karaoke captions. Layout is **auto** by
+default: split-screen (gameplay on the top half, streamer's face on
+the bottom half, panels meeting directly at the centre seam, no brand
+bar) only when a corner facecam sits over gameplay; with no facecam
+or an IRL / Just Chatting / no-game source it cuts a single
+full-screen frame instead (see Layout below).
 
-- **Signal priority:** 1) chat + volume spike together, 2) chat spike
-  only, 3) volume spike only — with a retention quality bar that can
-  veto every tier, so loud-but-empty moments never become clips.
+- **Candidates:** chat spikes (tier 1) plus transcript/semantic
+  moments (tier 2), with a retention quality bar that can veto every
+  tier. **Volume/loudness is never used** to find, boost or rank
+  clips (2026-12-24).
 - **Proven live:** clips produced by this pipeline are published on
   Instagram at [@streamclips183](https://www.instagram.com/streamclips183).
-- **189 automated tests**, dark/minimal local web UI, no build step.
+- **Automated tests**, dark/minimal local web UI, no build step.
 
 > Only clip streams you own or have explicit creator permission to
 > repost (e.g. official creator clipping programs).
@@ -25,13 +28,14 @@ yellow karaoke captions.
 
 ```
 VOD link (Twitch / YouTube / yt-dlp sites)
-  -> chat replay fetch (Twitch GraphQL / YouTube live-chat) + audio analysis
-  -> candidate pool: chat spikes, volume peaks, transcript story moments
+  -> chat replay fetch (Twitch GraphQL / YouTube live-chat)
+  -> candidate pool: chat spikes + transcript story moments
+     (no chat replay -> transcript moments only; neither -> no clips)
   -> transcription of candidate windows only (platform captions or local Whisper)
-  -> retention scoring 0-100 (hook, speech, story, chat, volume) + quality bar
+  -> retention scoring 0-100 (semantic, speech, story, chat) + quality bar
   -> topic-context window refinement (setup -> payoff, off-topic trimmed)
-  -> FFmpeg cut to 1080x1920 split-screen (gameplay over facecam),
-     karaoke captions + coloured hook title burned in
+  -> FFmpeg cut to 1080x1920 (auto layout: split game/face, or
+     full-screen for IRL/no-facecam), karaoke captions + hook title
   -> review queue with scores, reasons, hooks and ready-to-post captions
 ```
 
@@ -42,7 +46,7 @@ Detects hype moments in timestamped stream chat logs, retention-scores candidate
 
 ## Quick Start
 
-1. **Paste a YouTube or Twitch VOD link directly** (downloads video + YouTube live chat replay, detects chat spikes — or falls back to audio-energy peaks when chat isn't available — and cuts **-10s to +10s** vertical `1080×1920` Reels):
+1. **Paste a YouTube or Twitch VOD link directly** (downloads video + chat replay, detects chat spikes — without chat replay only transcript moments from captions can be clipped, loudness is never a fallback — and cuts **-10s to +10s** vertical `1080×1920` Reels):
    ```powershell
    pip install -r requirements.txt
    python -m src.main url "https://www.youtube.com/watch?v=YOUR_VOD_ID"
@@ -57,13 +61,22 @@ Detects hype moments in timestamped stream chat logs, retention-scores candidate
    ```powershell
    python -m src.main clip --video path\to\vod.mp4 --chat path\to\chat.json
    ```
-   - `--mode split` (default): reference style -- gameplay panel on
-     top (half the height), facecam panel directly below it (half),
-     no brand bar or black strips. The facecam is cropped from
-     its corner overlay in the source (bottom-left by default;
-     `facecam` setting accepts other corners, an explicit fractional
-     `x:y:w:h` crop, or `none` for a blurred-fill bottom panel when
-     the source has no facecam).
+   - `--mode auto` (default, alias `--layout auto`): split **only**
+     when a corner facecam over gameplay actually exists. With
+     `--facecam none`, or an IRL / Just Chatting / no-game category
+     (from the download metadata, `--category`, `--source-kind`, or
+     an IRL/Just Chatting title hint), auto cuts a single
+     full-screen `1080×1920` frame (scale-to-fill + centre crop, no
+     partition, no blur bands). The resolved layout and reason are
+     recorded per clip in `queue.json` (`resolved_layout`,
+     `layout_requested`, `layout_reason`).
+   - `--mode fullscreen`: manual override — single full-screen frame.
+   - `--mode split`: manual override — reference style, gameplay
+     panel on top (half the height), facecam panel directly below
+     it (half), no brand bar or black strips. The facecam is cropped
+     from its corner overlay (`--facecam bottom-left` default; other
+     corners, an explicit fractional `x:y:w:h` crop, or `none` for a
+     blurred-fill bottom panel).
    - `--mode blur`: blurred vertical background + sharp centered 16:9 stream frame.
    - `--mode crop`: center-cropped 9:16 vertical frame.
 4. Install optional API publishing dependencies:
@@ -85,21 +98,33 @@ python -m src.webapp
 ```
 
 Then open <http://127.0.0.1:8765> in your browser. Paste a YouTube, Twitch, or
-other-platform VOD link and it returns vertical clips ranked by retention score, with signal
-priority feeding that score:
+other-platform VOD link and it returns vertical clips ranked by retention score:
 
-1. **Chat + volume spike together** (chat explodes while someone shouts)
-2. **Chat spike only**
-3. **Volume spike only** (fills remaining clip slots; toggle "Volume must
-   match chat" in settings to exclude these)
+1. **Chat spike** (tier 1)
+2. **Transcript moment** (tier 2 — semantic/story moments from captions;
+   the only candidates when there is no chat replay)
 
-The UI shows platform detection, honest job stages, a chat + volume spike
-timeline chart, and a review queue with 9:16 previews, tier/signal labels and
+Volume/loudness plays no part. The UI shows platform detection, honest
+job stages, a chat spike timeline chart, and a review queue with 9:16
+previews, tier/signal labels and
 scores. It binds to `127.0.0.1` only — a local tool with no login, so don't
 expose it to your network. You still need **FFmpeg** (with `ffprobe`, ideally
 built with libass for subtitle burn-in) on your PATH.
 
 <!-- Screenshot: add a Web UI screenshot here (docs/screenshot.png). -->
+
+### Layout: auto / full-screen / split
+
+Vertical framing defaults to **Auto** in the web UI and CLI
+(`--mode auto`): the split (gameplay over facecam) is used only when
+a corner facecam over gameplay actually exists. Set **Facecam** to
+*None* (or `--facecam none`), or clip an IRL / Just Chatting / no-game
+source (detected from the download's category metadata, or
+`--category` / `--source-kind`), and auto cuts one full-screen
+1080×1920 frame — subject centred, no partition, no blur bands.
+**Full-screen**, **Split**, **Blur fill** and **Centre crop** remain
+manual overrides. Every clip/job records the resolved layout and why
+(`resolved_layout`, `layout_reason`).
 
 ### Retention-first selection (v2)
 
@@ -108,17 +133,20 @@ loudest moments of a two-hour stream and they were mostly contextless
 shouting and production talk ("full cam", "full screen") — nothing to
 hold an Instagram viewer's attention. Selection now works differently:
 
-- **Candidate pool is wider than spikes**: chat spikes, volume peaks
-  (top 4x the clip cap) and transcript-proposed story moments all enter
-  the pool.
+- **Candidate pool is wider than spikes**: chat spikes and
+  transcript-proposed story moments enter the pool (transcript slots
+  are reserved so busy chat cannot starve them). Without chat replay
+  the pool is transcript moments only; with neither chat nor a
+  transcript, no clips are cut — the loudest moments are never used.
 - **Every candidate is retention-scored 0-100** from what is actually
   said: semantic hook/interestingness (hook phrases, questions,
   surprise/conflict, laughter, money/numbers, named entities), speech
   density, story completeness (setup -> payoff, sentence boundaries),
-  plus chat and volume as smaller signals. Tier priority
-  (1 chat+volume > 2 chat > 3 volume) feeds the score, but the
-  **quality bar vetoes every tier**.
-- **Music-only / low-speech peaks are rejected** however loud they are,
+  plus chat as a smaller signal (weights: semantic 35, speech 20,
+  story 20, chat 25). Tier (1 chat spike > 2 transcript moment) feeds
+  the score, but the **quality bar vetoes every tier**.
+- **Music-only / low-speech moments are rejected** however big the
+  chat spike was,
   as are repetition loops and production/meta talk.
 - **Hook-first, topic-context editing**: the transcript is segmented
   into sentence/topic units (discourse markers, pauses, keyword shift,
@@ -138,7 +166,7 @@ hold an Instagram viewer's attention. Selection now works differently:
   hook quote from the transcript; captions are large, word-by-word,
   and inside the Instagram safe zone.
 - **Explainability**: each clip shows its retention score, breakdown
-  (chat / volume / speech / hook / story) and why it was picked.
+  (chat / speech / hook / story) and why it was picked.
   Rejected moments are listed with why they fell short and are not cut.
   If nothing passes the bar (default 45/100, adjustable in settings or
   `--retention-threshold`), the job says so honestly and cuts nothing
@@ -146,7 +174,7 @@ hold an Instagram viewer's attention. Selection now works differently:
 - Scoring needs a transcript: platform captions when available, or
   optional local Whisper transcribing only candidate windows (so a
   multi-hour Twitch VOD is not transcribed end to end). With no transcript, clips are labelled
-  "retention not verified" and ranked by chat/volume only — never
+  "retention not verified" and ranked by chat score only — never
   presented as quality-checked.
 
 
@@ -163,9 +191,10 @@ hold an Instagram viewer's attention. Selection now works differently:
   varies with language, slang, shouting and game audio — treat captions as a
   reviewable draft. English works best.
 - **Hook title**: the clip's topic/context line in vivid yellow bold
-  display type (heavy black outline), horizontally centred just
-  above the seam between the two panels -- on the gameplay, never
-  over the creator's face -- for the first ~4 seconds.
+  display type (heavy black outline) for the first ~4 seconds —
+  horizontally centred just above the seam between the two panels in
+  split layout (on the gameplay, never over the creator's face), and
+  in the upper third of the frame in full-screen layout.
   **Motion graphics** (off by default / subtle / bold): spike-score
   badge, progress bar and punch-in zoom remain available in settings.
 
@@ -173,9 +202,9 @@ hold an Instagram viewer's attention. Selection now works differently:
 
 | Source | Video | Chat replay | Detection |
 |---|---|---|---|
-| YouTube stream VOD | ✅ via yt-dlp | ✅ when the VOD has live-chat replay | Chat + volume tiers, else volume |
-| Twitch VOD | ✅ via yt-dlp | ✅ built-in GraphQL chat fetch | Chat + volume tiers, else volume |
-| Other sites yt-dlp supports (e.g. Kick, Vimeo, X, TikTok) | ⚠️ best-effort | ❌ | Volume peaks only, labelled as such |
+| YouTube stream VOD | ✅ via yt-dlp | ✅ when the VOD has live-chat replay | Chat spikes + transcript moments; no chat -> transcript only |
+| Twitch VOD | ✅ via yt-dlp | ✅ built-in GraphQL chat fetch | Chat spikes + transcript moments; no chat -> transcript only |
+| Other sites yt-dlp supports (e.g. Kick, Vimeo, X, TikTok) | ⚠️ best-effort | ❌ | Transcript moments only (captions needed), else no clips |
 
 - **VODs/replays only** — a stream that is still live won't work; wait for the VOD.
 - Private, members-only, sub-only, or login-walled videos can't be downloaded
@@ -210,7 +239,7 @@ the CLI with `--live`.
 
 ## Tests
 
-189 tests covering platform detection, chat/volume fusion, retention
+Tests covering platform detection, chat-only ranking, auto layout, retention
 scoring, topic-context boundaries, karaoke caption timing, selection
 fairness, and the web API lifecycle:
 
@@ -222,7 +251,7 @@ python -m unittest discover -s tests
 
 - Local tool: binds to `127.0.0.1`, no login, jobs are in-memory.
   Not a hosted multi-user service.
-- Retention scoring is heuristic (transcript/chat/volume signals),
+- Retention scoring is heuristic (transcript/chat signals; loudness is not used),
   not an LLM judge; Whisper captions can mis-hear names and slang.
 - Full VOD download first, so multi-hour streams take time and disk.
 - Publishing from the UI is dry-run only (see below).

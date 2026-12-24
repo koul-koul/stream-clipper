@@ -382,7 +382,7 @@ def _timeline_from_buckets(buckets: dict, bucket_seconds: float,
 
 
 def audio_rms_timeline(video_path: Path, bucket_seconds: float = 2.0) -> List[dict]:
-    """Audio RMS bucket series [{t, db}] for charting alongside chat volume."""
+    """Deprecated RMS series helper; the chart is chat-only now."""
     return _timeline_from_buckets(
         _audio_rms_buckets(video_path, bucket_seconds), bucket_seconds)
 
@@ -442,13 +442,11 @@ def detect_audio_energy_spikes(
     cooldown_seconds: float = 25.0,
     video_duration: Optional[float] = None,
 ) -> List[SpikeWindow]:
-    """Fallback hype detector when a VOD has no chat replay.
+    """Deprecated: loudness detection, no longer used for clipping.
 
-    Uses FFmpeg astats per short window to pick the loudest audio energy bursts
-    (cheering, yelling, big moments). Windows are source="audio" and must
-    never be presented as chat spikes. When chat data exists, volume spikes
-    only boost corresponding chat spikes (see src/fusion.py); audio-only
-    clips are only produced when chat is unavailable.
+    Volume spikes were removed from candidate detection and ranking
+    (Tanishq, 2026-12-24): the pipeline never calls this. Kept only
+    so older external callers do not break; do not wire it back in.
     """
     windows, _timeline = detect_audio_energy_spikes_with_timeline(
         video_path=video_path, before_seconds=before_seconds,
@@ -468,12 +466,8 @@ def detect_audio_energy_spikes_with_timeline(
     cooldown_seconds: float = 25.0,
     video_duration: Optional[float] = None,
 ) -> Tuple[List[SpikeWindow], List[dict]]:
-    """Like detect_audio_energy_spikes, plus the RMS bucket timeline.
-
-    Returns (windows, [{t, db}, ...]) from a single FFmpeg pass, so the web
-    UI can chart volume alongside chat and the fusion step can match volume
-    peaks to chat spikes without re-decoding the audio.
-    """
+    """Deprecated: see detect_audio_energy_spikes. Not used by the
+    pipeline or the chart (chat-only since 2026-12-24)."""
     buckets = _audio_rms_buckets(video_path, bucket_seconds)
     windows = _windows_from_buckets(
         buckets, before_seconds, after_seconds, bucket_seconds,
@@ -483,10 +477,13 @@ def detect_audio_energy_spikes_with_timeline(
 
 
 def load_source_metadata(video_path: Path) -> dict:
-    """Title/streamer/platform from yt-dlp's .info.json sidecar, if present.
+    """Title/streamer/platform/category from yt-dlp's .info.json sidecar.
 
-    Best-effort and honest: missing/corrupt sidecar returns {} so caption
-    generation falls back to signals-only instead of inventing a title.
+    ``category``/``categories`` feed the auto-layout heuristic
+    (IRL / Just Chatting / no-game -> full-screen; see
+    src/reference_style.decide_layout). Best-effort and honest:
+    missing/corrupt sidecar returns {} so callers fall back instead
+    of inventing metadata.
     """
     info_path = video_path.with_suffix(".info.json")
     try:
@@ -495,8 +492,18 @@ def load_source_metadata(video_path: Path) -> dict:
         return {}
     if not isinstance(data, dict):
         return {}
+    categories = [str(c).strip() for c in (data.get("categories") or [])
+                  if str(c).strip()]
+    category = str(data.get("category") or data.get("game") or
+                   data.get("genre") or "").strip()
+    if not category and categories:
+        category = categories[0]
+    if category and category not in categories:
+        categories = [category] + categories
     return {
         "source_title": str(data.get("title") or "").strip(),
         "streamer": str(data.get("channel") or data.get("uploader") or "").strip(),
         "platform": str(data.get("extractor_key") or data.get("extractor") or "").strip(),
+        "category": category,
+        "categories": categories,
     }
