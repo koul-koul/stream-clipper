@@ -427,18 +427,29 @@ class TestPeakContainmentAndCaptionStyles(unittest.TestCase):
         self.assertFalse(score.passed)
         self.assertEqual(score.hook_text, "")
 
-    def test_missing_signals_no_free_ride(self):
-        # Both signals missing (transcript proposal) must not outscore
-        # the same window with a real weak volume signal by a wide
-        # renormalisation margin; missing signals are imputed neutrally.
+    def test_missing_chat_no_free_ride_and_volume_ignored(self):
+        # Missing chat (transcript proposal) is imputed neutrally, and
+        # volume is not a signal at all: a loud window scores exactly
+        # the same as the identical quiet one (2026-12-24).
         cues = hook_story_cues()
-        both_missing = score_candidate(start=0, end=24, peak_time=12,
-                                       cues=cues, tier=3)
-        weak_volume = score_candidate(start=0, end=24, peak_time=12,
-                                      cues=cues, tier=3,
-                                      volume_multiplier=1.2)
-        self.assertEqual(both_missing.missing_signals, ["chat", "volume"])
-        self.assertLess(abs(both_missing.total - weak_volume.total), 6.0)
+        quiet = score_candidate(start=0, end=24, peak_time=12,
+                                cues=cues, tier=2)
+        loud = score_candidate(start=0, end=24, peak_time=12,
+                               cues=cues, tier=2,
+                               volume_multiplier=100.0)
+        self.assertEqual(quiet.missing_signals, ["chat"])
+        self.assertEqual(quiet.total, loud.total)
+        self.assertEqual(quiet.to_dict(), loud.to_dict())
+        self.assertEqual(loud.volume, 0.0)
+        self.assertNotIn("volume", " ".join(loud.reasons).lower())
+        # Same with a real chat spike: loudness adds nothing.
+        chat_quiet = score_candidate(start=0, end=24, peak_time=12,
+                                     cues=cues, tier=1,
+                                     chat_multiplier=4.0)
+        chat_loud = score_candidate(start=0, end=24, peak_time=12,
+                                    cues=cues, tier=1, chat_multiplier=4.0,
+                                    volume_multiplier=100.0)
+        self.assertEqual(chat_quiet.total, chat_loud.total)
 
     def test_chat_bonus_requires_actual_spike(self):
         # Excited sample messages with no chat spike (multiplier 0)

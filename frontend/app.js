@@ -8,7 +8,7 @@
      POST /api/jobs/<id>/publish-dry-run   {clip_id}   (dry-run only, ever)
    Redesign notes: phone-frame clip feed with tap/hover play + mute + seek,
    Atropos-style pointer tilt (hand-rolled, desktop pointer only),
-   muted EvilCharts-style dual chart. API/settings contract unchanged.
+   muted EvilCharts-style chat chart. API/settings contract unchanged.
 */
 
 const $ = (id) => document.getElementById(id);
@@ -62,7 +62,7 @@ const els = {
 
 const DEFAULT_PLATFORM_NOTE =
   "YouTube and Twitch links get chat-spike detection when chat replay is available. " +
-  "Other platforms fall back to audio peaks, clearly labelled as audio.";
+  "Without chat replay, only transcript moments can be clipped — loudness is not used.";
 
 const state = {
   platformTimer: null,
@@ -140,18 +140,18 @@ function platformNoteFor(data) {
   const support = String((data && data.chat_support) || "").toLowerCase();
   if (platform.includes("youtube") || platform === "yt") {
     return "YouTube: chat replay if available — spikes come from chat messages. " +
-      "If this video has no chat replay, audio peaks are used and labelled as audio.";
+      "Without chat replay, only transcript moments can be clipped.";
   }
   if (platform.includes("twitch")) {
     return "Twitch: chat replay is fetched automatically for VODs. If it cannot " +
-      "be retrieved, audio peaks are used and labelled as audio.";
+      "be retrieved, only transcript moments can be clipped.";
   }
   if (support.includes("chat")) {
-    return "Chat replay may be available for this platform; if not, audio peaks " +
-      "are used and labelled as audio.";
+    return "Chat replay may be available for this platform; if not, only " +
+      "transcript moments can be clipped.";
   }
-  return "No chat replay for this platform — audio-peak fallback, labelled as audio. " +
-    "Clips are still cut around the loudest moments.";
+  return "No chat replay for this platform — clips can only come from " +
+    "transcript moments when captions exist; loudness is not used.";
 }
 
 function setBadge(text, tone) {
@@ -252,7 +252,8 @@ function readSettings() {
     after: num("set-after", 10, 0, 120),
     multiplier: num("set-multiplier", 2.8, 1, 10),
     min_msgs: Math.round(num("set-min-msgs", 5, 1, 1000)),
-    mode: modeInput ? modeInput.value : "split",
+    mode: modeInput ? modeInput.value : "auto",
+    facecam: $("set-facecam").value,
     top: Math.round(num("set-top", 5, 1, 20)),
     max_height: Math.round(num("set-max-height", 720, 144, 4320)),
     captions: $("set-captions").value,
@@ -263,8 +264,6 @@ function readSettings() {
     caption_highlight_colour: normalizeColour(
       $("set-caption-highlight-colour").value),
     motion: $("set-motion").value,
-    volume_sensitivity: num("set-volume-sensitivity", 1.5, 1, 10),
-    require_both_signals: $("set-require-both").value === "true",
     retention_threshold: num("set-retention-threshold", 45, 0, 100),
   };
 }
@@ -274,7 +273,9 @@ function updateSettingsSummary() {
   const chips = [
     `${s.before}s before · ${s.after}s after`,
     `${s.multiplier}× spike`,
-    s.mode === "split" ? "Split (game / face)" : s.mode === "blur" ? "Blur fill" : "Centre crop",
+    s.mode === "auto" ? "Auto layout" : s.mode === "fullscreen" ? "Full-screen"
+      : s.mode === "split" ? "Split (game / face)" : s.mode === "blur" ? "Blur fill" : "Centre crop",
+    s.facecam === "none" ? "No facecam" : `Facecam ${s.facecam}`,
     `Up to ${s.top} clips`,
     `${s.max_height}p`,
     `Subtitles ${s.captions}${s.captions === "off" ? "" : ` (${s.caption_style})`}`,
@@ -283,7 +284,6 @@ function updateSettingsSummary() {
         ? `Karaoke highlight ${s.caption_highlight_colour}`
         : "Karaoke highlight off",
     `Motion ${s.motion}`,
-    s.require_both_signals ? "Volume must match chat" : "Volume fills slots",
     s.captions === "off"
       ? "Retention unverified (subtitles off)"
       : `Retention bar ${s.retention_threshold}/100`,
@@ -301,7 +301,7 @@ function stageToStep(job) {
   if (job.status === "done") return "done";
   const text = `${job.stage || ""} ${job.message || ""}`.toLowerCase();
   if (/cut|render|encod|clip|reel|export|caption/.test(text)) return "cut";
-  if (/detect|spike|chat|audio|peak|analy|scan/.test(text)) return "detect";
+  if (/detect|spike|chat|transcript|peak|analy|scan/.test(text)) return "detect";
   if (/download|fetch|queue|start|prepar/.test(text)) return "download";
   return job.status === "queued" ? "download" : "detect";
 }
@@ -439,11 +439,11 @@ function sourceBannerText(job) {
   const isDemo = Boolean(job.is_demo || job.type === "demo");
   const platformName = job.platform && job.platform.display_name;
   const prefix = isDemo ? "Synthetic demo data. " : "";
-  if (job.source === "audio") {
+  if (job.source === "transcript") {
     return {
-      strong: "Audio-based clips.",
+      strong: "Transcript-based clips.",
       rest: ` ${prefix}No chat replay was used${platformName ? ` for this ${platformName} stream` : ""} — ` +
-        "these peaks come from audio loudness, not chat messages.",
+        "these moments come from what was said, not chat or loudness.",
     };
   }
   if (job.source === "chat") {
@@ -463,7 +463,6 @@ function sourceBannerText(job) {
 
 const RETENTION_PARTS = [
   ["chat", "Chat"],
-  ["volume", "Volume"],
   ["speech", "Speech"],
   ["semantic", "Hook / semantic"],
   ["story", "Story"],
@@ -482,7 +481,7 @@ const CONTEXT_SCORE_KEYS = ["context_completeness", "context_completeness_score"
 const UNVERIFIED_NOTE =
   "Retention unverified: speech and hook quality were not verified because " +
   "no transcript was available, so the retention bar did not reject any " +
-  "moment. Clips are ranked by chat/volume signals only; enable platform " +
+  "moment. Clips are ranked by chat score only; enable platform " +
   "captions or Whisper captions for retention scoring.";
 
 function isUnverified(item) {
@@ -493,7 +492,7 @@ function isUnverified(item) {
 /* The backend repeats the unverified explanation in quality_note and in
    every clip's retention_reasons; it is shown once, in the banner only. */
 function isUnverifiedNote(text) {
-  return /retention[- ]unverified|not verified because no transcript|speech and hook quality were not verified|ranked by chat\/volume signals only/i
+  return /retention[- ]unverified|not verified because no transcript|speech and hook quality were not verified|ranked by chat (score|signal)/i
     .test(String(text || ""));
 }
 
@@ -724,14 +723,12 @@ function renderEmptyState(info) {
     /no moment.*passed the retention bar|rejected by the retention bar/i.test(qualityNote);
   let heading, text, guidance, focusId = "set-multiplier";
 
-  if (outcome === "strict_no_chat") {
-    heading = "No clips — volume must match chat";
-    text = qualityNote ||
-      "Strict mode is on and there was no chat spike for a volume peak " +
-      "to match, so volume-only moments were not cut.";
-    guidance = "Turn strict mode off in clip settings to cut volume-only " +
-      "clips, or use a VOD with chat replay.";
-    focusId = "set-require-both";
+  if (outcome === "no_candidates" && /no chat replay/i.test(qualityNote)) {
+    heading = "No clips — no chat replay or transcript moment";
+    text = qualityNote;
+    guidance = "Use a VOD with chat replay, or enable platform/Whisper " +
+      "captions so transcript moments can be scored. Loudness is not used.";
+    focusId = "set-captions";
   } else if (rejected.length && overflow.length === rejected.length) {
     heading = "Passed moments were not cut";
     text = "Every candidate below passed the retention bar but ranked below " +
@@ -930,13 +927,13 @@ function renderResults(job) {
     }
     const rejectedBit = bits.length ? ` \u00b7 ${bits.join(" \u00b7 ")}` : "";
     els.resultsCount.textContent = clips.length
-      ? `${clips.length} clip${clips.length === 1 ? "" : "s"} \u00b7 ranked chat + volume first, then chat, then volume${rejectedBit}`
+      ? `${clips.length} clip${clips.length === 1 ? "" : "s"} \u00b7 chat spikes and transcript moments, ranked by retention${rejectedBit}`
       : failedCount
         ? `0 clips passed the retention bar${rejectedBit}`
         : rejected.length
           ? `0 clips cut${rejectedBit}`
-          : outcome === "strict_no_chat"
-            ? "0 clips \u00b7 strict mode: volume must match chat"
+          : outcome === "no_candidates"
+            ? "0 clips \u00b7 no chat spike or transcript moment"
             : unverified && outcome !== "no_candidates"
               ? "0 clips \u00b7 retention unverified"
               : "";
@@ -982,7 +979,7 @@ function renderResults(job) {
 
   if (timeline.length > 1) {
     els.chartCard.hidden = false;
-    renderChart(timeline, spikes, job.source, Array.isArray(job.audio_timeline) ? job.audio_timeline : []);
+    renderChart(timeline, spikes, job.source);
   } else {
     els.chartCard.hidden = true;
   }
@@ -993,7 +990,7 @@ function renderResults(job) {
   els.resultsHeading.focus({ preventScroll: false });
 }
 
-/* Muted dual-series chart, hand-built SVG (EvilCharts technique, restrained). */
+/* Muted chat-only chart, hand-built SVG (EvilCharts technique, restrained). */
 function smoothPath(pts) {
   if (pts.length < 3) {
     return pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
@@ -1009,7 +1006,7 @@ function smoothPath(pts) {
   return d;
 }
 
-function renderChart(timeline, spikes, source, audioTimeline) {
+function renderChart(timeline, spikes, source) {
   const NS = "http://www.w3.org/2000/svg";
   const width = 960, height = 270;
   const pad = { top: 30, right: 16, bottom: 34, left: 44 };
@@ -1046,7 +1043,6 @@ function renderChart(timeline, spikes, source, audioTimeline) {
     defs.appendChild(grad);
   };
   makeGradient("spike-gradient", [["0%", "rgba(139,124,246,0.28)"], ["100%", "rgba(139,124,246,0.01)"]]);
-  makeGradient("volume-gradient", [["0%", "rgba(201,154,74,0.18)"], ["100%", "rgba(201,154,74,0.01)"]]);
   svg.appendChild(defs);
 
   const svgEl = (tag, attrs, text) => {
@@ -1070,21 +1066,6 @@ function renderChart(timeline, spikes, source, audioTimeline) {
   svgEl("path", { d: `${chatPath} L${x(tMax).toFixed(1)},${y(0)} L${x(tMin).toFixed(1)},${y(0)} Z`,
                   class: "chart-area" });
   svgEl("path", { d: chatPath, class: "chart-line" });
-
-  const audioPoints = (audioTimeline || [])
-    .map((p) => ({ t: Number(p.t) || 0, db: Number(p.db) }))
-    .filter((p) => Number.isFinite(p.db) && p.t >= tMin && p.t <= tMax)
-    .sort((a, b) => a.t - b.t);
-  const hasAudio = audioPoints.length > 1 && source !== "audio";
-  if (hasAudio) {
-    const dbMin = Math.min(...audioPoints.map((p) => p.db));
-    const dbMax = Math.max(...audioPoints.map((p) => p.db), dbMin + 1);
-    const yDb = (db) => pad.top + innerH - ((db - dbMin) / (dbMax - dbMin)) * innerH;
-    const audioPath = smoothPath(audioPoints.map((p) => [x(p.t), yDb(p.db)]));
-    svgEl("path", { d: `${audioPath} L${x(audioPoints[audioPoints.length - 1].t).toFixed(1)},${y(0)} L${x(audioPoints[0].t).toFixed(1)},${y(0)} Z`,
-                    class: "chart-area-audio" });
-    svgEl("path", { d: audioPath, class: "chart-line-audio", fill: "none" });
-  }
 
   const peakTimes = [];
   spikes.forEach((spike) => {
@@ -1111,22 +1092,16 @@ function renderChart(timeline, spikes, source, audioTimeline) {
 
   els.chart.replaceChildren(svg);
 
-  const unit = source === "audio" ? "audio level" : "messages";
+  const unit = "messages";
   const peakText = `${spikes.length} peak${spikes.length === 1 ? "" : "s"} marked`;
   const legendItem = (swatchClass, label) => {
     const item = el("span", "legend-item");
     item.append(el("span", `legend-swatch ${swatchClass}`), document.createTextNode(label));
     return item;
   };
-  if (source === "audio") {
-    els.chartLegend.replaceChildren(
-      legendItem("legend-volume", "Audio level"), el("span", null, peakText));
-  } else {
-    const items = [legendItem("legend-chat", "Chat messages")];
-    if (hasAudio) items.push(legendItem("legend-volume", "Volume"));
-    items.push(legendItem("legend-peak", peakText));
-    els.chartLegend.replaceChildren(...items);
-  }
+  els.chartLegend.replaceChildren(
+    legendItem("legend-chat", "Chat messages"),
+    legendItem("legend-peak", peakText));
   els.chart.setAttribute("aria-label",
     `Timeline of ${unit} from ${fmtTime(tMin)} to ${fmtTime(tMax)}, ` +
     `peaking at ${Math.round(cMax)}. ` +
@@ -1134,7 +1109,7 @@ function renderChart(timeline, spikes, source, audioTimeline) {
       ? `Detected peaks at ${peakTimes.map(fmtTime).join(", ")}.`
       : "No peaks detected.") +
     " Full data is in the table below the chart.");
-  els.chartTableCountHead.textContent = source === "audio" ? "Audio level" : "Messages";
+  els.chartTableCountHead.textContent = "Messages";
 
   const peakSet = new Set(peakTimes.map((t) => Math.round(t)));
   const stride = Math.max(1, Math.ceil(points.length / 120));
@@ -1180,7 +1155,7 @@ function sampleMessagesFor(clip, spikes) {
   return match && Array.isArray(match.sample_messages) ? match.sample_messages : [];
 }
 
-const TIER_DEFAULTS = { 1: "Chat + volume", 2: "Chat only", 3: "Volume only" };
+const TIER_DEFAULTS = { 1: "Chat spike", 2: "Transcript moment" };
 
 function svgIcon(paths, size) {
   const NS = "http://www.w3.org/2000/svg";
@@ -1203,7 +1178,7 @@ function svgIcon(paths, size) {
 }
 
 function renderClipCard(clip, index, job, spikes) {
-  const isAudio = (clip.source || job.source) === "audio";
+  const isTranscript = (clip.source || job.source) === "transcript";
   const card = el("article", "clip-card");
   card.style.setProperty("--i", String(index));
 
@@ -1214,8 +1189,8 @@ function renderClipCard(clip, index, job, spikes) {
   const tierBadge = tier
     ? el("span", `tier-chip tier-${tier}`,
         `Tier ${tier} · ${clip.priority_label || TIER_DEFAULTS[tier] || ""}`.trim())
-    : el("span", `tier-chip ${isAudio ? "tier-audio" : "tier-2"}`,
-        isAudio ? "Audio peak" : "Chat spike");
+    : el("span", `tier-chip ${isTranscript ? "tier-2" : "tier-1"}`,
+        isTranscript ? "Transcript moment" : "Chat spike");
   badges.appendChild(tierBadge);
   const scoreText = clip.combined_score != null
     ? `Score ${Number(clip.combined_score).toFixed(2)}`
@@ -1370,10 +1345,13 @@ function renderClipCard(clip, index, job, spikes) {
   if (clip.combined_score != null) addMeta("Score", Number(clip.combined_score).toFixed(2));
   addMeta("Spike", fmtMultiplier(clip.multiplier));
   addMeta("Subtitles", captionsLabel(clip));
-  if (isAudio) {
-    addMeta("Source", "Audio peak");
+  if (isTranscript) {
+    addMeta("Source", "Transcript moment");
   } else {
     addMeta("Messages", clip.message_count != null ? String(clip.message_count) : "—");
+  }
+  if (clip.resolved_layout || clip.layout_mode) {
+    addMeta("Layout", clip.resolved_layout || clip.layout_mode);
   }
   if (clip.filename) addMeta("File", clip.filename, "meta-file");
   body.appendChild(meta);
@@ -1382,7 +1360,7 @@ function renderClipCard(clip, index, job, spikes) {
   if (retention) body.appendChild(retention);
 
   const samples = sampleMessagesFor(clip, spikes).slice(0, 4);
-  if (samples.length && !isAudio) {
+  if (samples.length && !isTranscript) {
     const box = el("div", "sample-messages");
     box.appendChild(el("h4", null, "Chat at the peak"));
     const list = el("ul");
@@ -1582,8 +1560,8 @@ document.querySelectorAll(".colour-swatch").forEach((swatch) => {
 
 ["set-before", "set-after", "set-multiplier", "set-min-msgs", "set-top", "set-max-height",
  "set-captions", "set-caption-style", "set-caption-highlight",
- "set-caption-highlight-colour", "set-motion", "set-volume-sensitivity",
- "set-require-both", "set-retention-threshold"]
+ "set-caption-highlight-colour", "set-motion", "set-facecam",
+ "set-retention-threshold"]
   .forEach((id) => {
     $(id).addEventListener("input", () => {
       syncHighlightColour();

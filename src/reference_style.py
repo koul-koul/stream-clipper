@@ -31,13 +31,23 @@ Facecam source: stream VODs carry the facecam as a corner overlay.
 ``facecam`` accepts a corner preset ("bottom-left" default -- the
 common Twitch layout and Zy0xxx's), "bottom-right", "top-left",
 "top-right", an explicit fractional crop "x:y:w:h" (fractions of the
-source frame), or "none". With "none" (no facecam in source) the
-bottom panel falls back to a blurred, darkened fill of the gameplay
-so the geometry/captions stay identical; callers should surface that
-fallback in their report. There is no ML face detection dependency:
-corner presets + explicit crop are the honest, predictable version.
+source frame), or "none".
+
+Layout modes (Tanishq, 2026-12-24): ``auto`` (default) uses the split
+ONLY when a corner facecam over gameplay actually exists. With no
+facecam (``facecam="none"``) or a full-screen IRL / Just Chatting /
+no-game source, auto resolves to a single full-screen 1080x1920
+centre crop -- no partition, no blur bands. ``fullscreen`` is the
+manual override for that; ``split``/``blur``/``crop`` remain manual
+overrides too (manual ``split`` + ``facecam="none"`` keeps the old
+blurred-fill bottom panel). :func:`decide_layout` is the heuristic;
+there is no ML face detection dependency: explicit facecam setting +
+category/title/source-kind hints are the honest, predictable version.
 """
 from __future__ import annotations
+
+import re
+from typing import NamedTuple, Optional, Sequence, Tuple, Union
 
 # Each panel is exactly half the canvas: the reference's brand bar
 # and bottom strip were removed and their height given to the panels.
@@ -125,13 +135,127 @@ def split_filter(width: int = 1080, height: int = 1920,
     )
 
 
-def hook_title_ass(hook_text: str, width: int = 1080, height: int = 1920,
-                   show_seconds: float = 4.0) -> str:
-    """Coloured hook/topic title centred just above the panel seam.
+LAYOUT_MODES = ("auto", "fullscreen", "split", "blur", "crop")
+_MODE_ALIASES = {"full-screen": "fullscreen", "full_screen": "fullscreen",
+                 "full": "fullscreen"}
 
-    Horizontally centred, bottom-anchored a small margin above the
-    boundary between the gameplay (top) and face (bottom) panels, so
-    it sits on the gameplay and never covers the creator's face.
+# Category / source-kind hints that mean there is no gameplay panel to
+# stack a corner facecam over: the streamer already fills the frame.
+_NO_GAME_HINTS = (
+    "irl", "just chatting", "chatting", "travel & outdoors",
+    "travel and outdoors", "travel & events", "people & blogs",
+    "podcast", "talk show", "no game",
+    "no-game", "non-gaming", "not gaming", "lifestyle", "vlog",
+    "full screen", "fullscreen", "full-screen", "facecam only",
+    "face cam only", "solo cam", "solo-cam",
+)
+_GAME_HINTS = ("gameplay", "gaming", "games", "game", "corner facecam",
+               "corner-facecam", "facecam overlay")
+
+
+class LayoutDecision(NamedTuple):
+    """Resolved layout + why (recorded in queue/job metadata)."""
+
+    layout: str          # fullscreen | split | blur | crop
+    reason: str
+    requested: str = "auto"
+
+    @property
+    def mode(self) -> str:  # alias: callers historically say "mode"
+        return self.layout
+
+
+def normalise_mode(mode) -> str:
+    text = str(mode or "auto").strip().lower()
+    return _MODE_ALIASES.get(text, text)
+
+
+def _hint_text(*values) -> str:
+    parts = []
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple, set)):
+            parts.extend(str(v) for v in value)
+        else:
+            parts.append(str(value))
+    return " | ".join(parts).strip().lower()
+
+
+def decide_layout(mode: str = "auto", facecam=DEFAULT_FACECAM,
+                  category: Optional[str] = None,
+                  categories: Optional[Sequence[str]] = None,
+                  title: Optional[str] = None,
+                  source_kind: Optional[str] = None,
+                  layout_hint: Optional[str] = None) -> LayoutDecision:
+    """Resolve ``auto`` to split/fullscreen; manual modes pass through.
+
+    Auto rules, in order: explicit ``facecam="none"`` -> fullscreen;
+    IRL / Just Chatting / no-game category, source-kind or layout hint
+    -> fullscreen; a corner facecam preset/crop (the default) over
+    gameplay -> split. Title is only a weak hint: an explicit IRL /
+    Just Chatting / no-game phrase in it counts, nothing else does.
+    """
+    requested = normalise_mode(mode)
+    if requested not in LAYOUT_MODES:
+        raise ValueError(
+            f"layout mode must be one of {', '.join(LAYOUT_MODES)}; "
+            f"got {mode!r}")
+    if requested != "auto":
+        return LayoutDecision(requested, f"manual override: {requested}",
+                              requested)
+    face_text = "" if facecam is None else str(facecam).strip().lower()
+    if face_text in ("none", "off", "no", "") and facecam is not None:
+        return LayoutDecision(
+            "fullscreen",
+            "auto: no facecam (facecam=none), single full-screen frame",
+            requested)
+    strong = _hint_text(category, categories, source_kind, layout_hint)
+    for hint in _NO_GAME_HINTS:
+        if re.search(r"(?<![a-z])" + re.escape(hint) + r"(?![a-z])", strong):
+            return LayoutDecision(
+                "fullscreen",
+                f"auto: IRL/no-game source ({hint!r} hint), "
+                "single full-screen frame", requested)
+    title_text = _hint_text(title)
+    for hint in ("irl", "just chatting", "no game", "no-game"):
+        if re.search(r"(?<![a-z])" + re.escape(hint) + r"(?![a-z])",
+                     title_text):
+            return LayoutDecision(
+                "fullscreen",
+                f"auto: IRL/no-game title hint ({hint!r}), "
+                "single full-screen frame", requested)
+    if any(hint in strong for hint in _GAME_HINTS):
+        return LayoutDecision(
+            "split",
+            "auto: corner facecam over gameplay (gameplay hint)",
+            requested)
+    return LayoutDecision(
+        "split",
+        "auto: corner facecam over gameplay "
+        f"({face_text or DEFAULT_FACECAM})", requested)
+
+
+def fullscreen_filter(width: int = 1080, height: int = 1920) -> str:
+    """Single full-screen 9:16 frame: scale-to-fill + centre crop.
+
+    Subject stays centred; no vstack partition and no blur bands --
+    for IRL / no-facecam sources that already fill the frame.
+    """
+    return (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},setsar=1")
+
+
+
+def hook_title_ass(hook_text: str, width: int = 1080, height: int = 1920,
+                   show_seconds: float = 4.0, layout: str = "split") -> str:
+    """Coloured hook/topic title, positioned for the resolved layout.
+
+    Split: horizontally centred, bottom-anchored a small margin above
+    the boundary between the gameplay (top) and face (bottom) panels,
+    so it sits on the gameplay and never covers the creator's face.
+    Fullscreen (and blur/crop): upper third of the single frame, well
+    above the captions -- there is no seam to sit on.
     Bold display face (different from the subtitles' Arial, similar
     punchy feel) in vivid yellow with a heavy black outline and shadow.
     Shown for the first ``show_seconds`` only; wraps to at most two
@@ -155,10 +279,14 @@ def hook_title_ass(hook_text: str, width: int = 1080, height: int = 1920,
     font_size = max(28, round(width * 0.058))       # ~63px at 1080 wide
     outline = max(3.0, width * 0.0075)              # ~8px heavy outline
     shadow = max(2.0, width * 0.0037)               # ~4px
-    seam_y = layout_heights(height)[0]
-    # Bottom-anchor just above the seam: clear of the face panel,
-    # close enough to read as sitting on the boundary.
-    pos_y = seam_y - max(16, round(height * 0.014))
+    if normalise_mode(layout) == "split":
+        seam_y = layout_heights(height)[0]
+        # Bottom-anchor just above the seam: clear of the face panel,
+        # close enough to read as sitting on the boundary.
+        pos_y = seam_y - max(16, round(height * 0.014))
+    else:
+        # Fullscreen: upper third, above the caption zone.
+        pos_y = round(height * 0.30)
     return "\n".join([
         "[Script Info]", "Title: Hook title", "ScriptType: v4.00+",
         f"PlayResX: {width}", f"PlayResY: {height}", "WrapStyle: 2",

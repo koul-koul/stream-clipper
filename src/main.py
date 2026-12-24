@@ -10,7 +10,6 @@ from .clipper import build_review_queue, get_video_duration, require_binary
 from .detect_spikes import detect_chat_spikes, load_chat_log
 from .captions import CaptionsUnavailable, parse_srt, parse_vtt, transcribe_windows
 from .fetch_stream import (
-    detect_audio_energy_spikes,
     download_stream_and_chat,
     download_stream_chat_and_captions,
     load_source_metadata,
@@ -104,14 +103,17 @@ def _load_cues(caption_path):
     return cues, ("platform" if cues else "none")
 
 
-def _select_and_cut(video_path, chat_windows, audio_windows, cues,
+def _select_and_cut(video_path, chat_windows, cues,
                     captions_status, source, duration, out_dir, mode,
-                    top, threshold, meta, volume_available=None):
-    """Fuse tiers, retention-score, cut only passing clips, explain rest."""
-    # Fuse uncapped, then allocate the candidate pool per tier: capping
-    # fusion output tier-first let 20 chat spikes fill the pool and
-    # starve tier-3 volume-only moments before they were ever scored.
-    fused = fuse_spikes(chat_windows, audio_windows, max_clips=None)
+                    top, threshold, meta, facecam="bottom-left",
+                    category=None, source_kind=None):
+    """Rank chat spikes, retention-score, cut passing clips, explain rest.
+
+    No volume/loudness anywhere (2026-12-24). With no chat spikes the
+    only candidates are transcript/semantic moments proposed during
+    selection from ``cues``; with neither, nothing is cut.
+    """
+    fused = fuse_spikes(chat_windows, max_clips=None)
     fused_by_id = {f.window.id: f.to_dict() for f in fused}
     pool = allocate_candidate_pool(
         [f.window for f in fused], fused_by_id, max(top * 4, 20))
@@ -137,8 +139,7 @@ def _select_and_cut(video_path, chat_windows, audio_windows, cues,
             print(f"No transcript available: {exc}")
     selected, retention_by_id, rejected, quality_note = evaluate_candidates(
         pool, fused_by_id, cues, source, duration,
-        top=top, threshold=threshold, transcript_coverage=coverage,
-        volume_available=volume_available)
+        top=top, threshold=threshold, transcript_coverage=coverage)
     for item in rejected:
         print(f"Rejected {item['id']} at {item['peak_time']:.0f}s "
               f"(retention {item.get('retention_score')}): "
@@ -150,7 +151,11 @@ def _select_and_cut(video_path, chat_windows, audio_windows, cues,
         return None
     queue_path = build_review_queue(
         video_path=video_path, windows=selected, output_dir=out_dir,
-        mode=mode, fused_by_id=fused_by_id, caption_cues=cues,
+        mode=mode, facecam=facecam,
+        category=category or meta.get("category") or None,
+        categories=meta.get("categories") or None,
+        source_kind=source_kind,
+        fused_by_id=fused_by_id, caption_cues=cues,
         captions_status=captions_status,
         source_title=meta.get("source_title", ""),
         streamer=meta.get("streamer", ""),
@@ -167,6 +172,27 @@ def _select_and_cut(video_path, chat_windows, audio_windows, cues,
 
 
 
+def _add_layout_args(parser) -> None:
+    parser.add_argument(
+        "--mode", "--layout", dest="mode",
+        choices=["auto", "fullscreen", "split", "blur", "crop"],
+        default="auto",
+        help="Vertical layout: auto (default; split only for a corner "
+             "facecam over gameplay, else full-screen), fullscreen, "
+             "split, blur or crop")
+    parser.add_argument(
+        "--facecam", default="bottom-left",
+        help="Corner facecam preset (bottom-left/right, top-left/right), "
+             "explicit x:y:w:h crop, or 'none' for no facecam "
+             "(auto then goes full-screen)")
+    parser.add_argument("--category", default="",
+                        help="Stream category hint for auto layout "
+                             "(e.g. 'Just Chatting', 'IRL', a game name)")
+    parser.add_argument("--source-kind", default="",
+                        help="Source kind hint for auto layout "
+                             "(e.g. irl, gameplay, no-game)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stream chat-spike clipper & Instagram Graph API Reels uploader"
@@ -175,7 +201,7 @@ def main() -> None:
 
     demo_p = sub.add_parser("demo", help="Run an end-to-end synthetic demo using FFmpeg")
     demo_p.add_argument("--out", default="demo_output", help="Output folder")
-    demo_p.add_argument("--mode", choices=["split", "blur", "crop"], default="split")
+    _add_layout_args(demo_p)
 
     url_p = sub.add_parser(
         "url",
@@ -188,9 +214,9 @@ def main() -> None:
     url_p.add_argument("--after", type=float, default=10.0, help="Seconds after spike")
     url_p.add_argument("--multiplier", type=float, default=2.8, help="Spike vs median threshold")
     url_p.add_argument("--min-msgs", type=int, default=5, help="Min messages in peak bucket")
-    url_p.add_argument("--top", type=int, default=5, help="Max clips when using audio-energy fallback")
+    url_p.add_argument("--top", type=int, default=5, help="Max clips to cut")
     url_p.add_argument("--max-height", type=int, default=720, help="Max source download height")
-    url_p.add_argument("--mode", choices=["split", "blur", "crop"], default="split")
+    _add_layout_args(url_p)
     url_p.add_argument("--retention-threshold", type=float,
                        default=DEFAULT_THRESHOLD,
                        help="Retention bar 0-100; moments below it are rejected")
@@ -203,7 +229,7 @@ def main() -> None:
     clip_p.add_argument("--after", type=float, default=10.0, help="Seconds after spike")
     clip_p.add_argument("--multiplier", type=float, default=2.8, help="Spike vs median threshold")
     clip_p.add_argument("--min-msgs", type=int, default=5, help="Min messages in peak bucket")
-    clip_p.add_argument("--mode", choices=["split", "blur", "crop"], default="split")
+    _add_layout_args(clip_p)
     clip_p.add_argument("--captions", default="",
                         help="Optional .srt/.vtt transcript for retention scoring")
     clip_p.add_argument("--top", type=int, default=5, help="Max clips to cut")
@@ -232,7 +258,9 @@ def main() -> None:
             video_path=video_path,
             windows=windows,
             output_dir=out_dir / "clips",
-            mode=args.mode,
+            mode=args.mode, facecam=args.facecam,
+            category=args.category or None,
+            source_kind=args.source_kind or None,
         )
         print(f"Detected {len(windows)} hype spike(s). Queue written to: {queue_path}")
         print(json.dumps([w.to_dict() for w in windows], indent=2))
@@ -250,7 +278,7 @@ def main() -> None:
         cues, captions_status = _load_cues(caption_path)
 
         chat_windows = []
-        source = "audio"
+        source = "transcript"
         if chat_path is not None:
             print(f"Parsing chat log: {chat_path}")
             if chat_path.name.endswith(".live_chat.json"):
@@ -268,22 +296,20 @@ def main() -> None:
             )
             if messages:
                 source = "chat"
-        audio_windows = detect_audio_energy_spikes(
-            video_path=video_path,
-            before_seconds=args.before,
-            after_seconds=args.after,
-            top_n=max(args.top * 4, 20),
-            video_duration=duration,
-        )
-        if not chat_windows and not audio_windows and not cues:
-            print("No hype moments detected.")
+        if not chat_windows and not cues:
+            # No chat replay and no transcript: loudness is not a
+            # fallback (2026-12-24), so there is nothing honest to cut.
+            print("No chat spikes and no transcript available, so no "
+                  "clips were cut. Volume/loudness is not used to find "
+                  "moments; use a VOD with chat replay or captions.")
             return
         meta = load_source_metadata(Path(video_path))
         _select_and_cut(
-            Path(video_path), chat_windows, audio_windows, cues,
+            Path(video_path), chat_windows, cues,
             captions_status, source, duration, Path(args.out), args.mode,
             args.top, args.retention_threshold, meta,
-            volume_available=True)  # audio energy was analysed above
+            facecam=args.facecam, category=args.category or None,
+            source_kind=args.source_kind or None)
         return
 
     if args.command == "clip":
@@ -301,14 +327,18 @@ def main() -> None:
         )
         cues, captions_status = _load_cues(args.captions or None)
         if not windows and not cues:
-            print("No chat spikes met the threshold. Try lowering --multiplier or --min-msgs.")
+            print("No chat spikes met the threshold and no transcript "
+                  "was given. Try lowering --multiplier or --min-msgs, "
+                  "or pass --captions for transcript moments.")
             return
         meta = load_source_metadata(Path(video_path))
         _select_and_cut(
-            video_path, windows, [], cues, captions_status, "chat",
+            video_path, windows, cues, captions_status,
+            "chat" if windows else "transcript",
             duration, Path(args.out), args.mode, args.top,
             args.retention_threshold, meta,
-            volume_available=False)  # no audio analysis in clip mode
+            facecam=args.facecam, category=args.category or None,
+            source_kind=args.source_kind or None)
         return
 
     if args.command == "publish":

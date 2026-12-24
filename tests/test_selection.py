@@ -8,12 +8,12 @@ from src.detect_spikes import SpikeWindow
 from src.selection import allocate_candidate_pool, evaluate_candidates
 
 
-def _win(wid, peak, source="audio", multiplier=6.0):
+def _win(wid, peak, source="transcript", multiplier=6.0):
     return SpikeWindow(
         id=wid, peak_time=peak, clip_start=peak - 10, clip_end=peak + 10,
         peak_rate_per_sec=-1.0, baseline_rate_per_sec=-16.0,
         multiplier=multiplier, message_count=0,
-        sample_messages=["Audio peak"], source=source)
+        sample_messages=[], source=source)
 
 
 def _cues(start, lines):
@@ -44,20 +44,20 @@ STORY = [
 
 
 class TestSelection(unittest.TestCase):
-    def test_loud_music_and_production_rejected_story_selected(self):
+    def test_music_and_production_rejected_story_selected(self):
         windows = [_win("audio-001-100s", 100.0, multiplier=9.0),
                    _win("audio-002-300s", 300.0, multiplier=8.0),
                    _win("audio-003-500s", 500.0, multiplier=3.0)]
-        fused = {w.id: {"signals": ["volume"], "tier": 3,
-                        "priority_label": "Volume only", "chat_score": 0.0,
-                        "volume_score": w.multiplier,
-                        "combined_score": w.multiplier,
-                        "audio_peak_time": w.peak_time, "source": "audio"}
+        fused = {w.id: {"signals": [], "tier": 2,
+                        "priority_label": "Transcript moment", "chat_score": 0.0,
+                        "volume_score": 0.0,
+                        "combined_score": 0.0,
+                        "audio_peak_time": None, "source": "transcript"}
                  for w in windows}
         cues = (_cues(90, MUSIC) + _cues(290, PRODUCTION)
                 + _cues(490, STORY))
         selected, retention, rejected, note = evaluate_candidates(
-            windows, fused, cues, "audio", 600.0, top=5, threshold=45.0)
+            windows, fused, cues, "transcript", 600.0, top=5, threshold=45.0)
         selected_ids = [w.id for w in selected]
         self.assertIn("audio-003-500s", selected_ids)
         self.assertNotIn("audio-001-100s", selected_ids)
@@ -77,15 +77,37 @@ class TestSelection(unittest.TestCase):
         self.assertGreaterEqual(win.clip_end - win.clip_start, 14.0)
         self.assertLessEqual(win.clip_end - win.clip_start, 46.0)
 
+    def test_music_only_captions_are_unverified_not_a_verified_pass(self):
+        # [music]-only caption track: retention cannot be verified, so
+        # the candidate is labelled unverified with no score -- never a
+        # verified pass at exactly the threshold.
+        windows = [_win("audio-001-100s", 100.0, multiplier=9.0)]
+        fused = {windows[0].id: {"signals": [], "tier": 2,
+                                 "priority_label": "Transcript moment",
+                                 "chat_score": 0.0, "volume_score": 0.0,
+                                 "combined_score": 0.0,
+                                 "audio_peak_time": None, "source": "transcript"}}
+        selected, retention, rejected, note = evaluate_candidates(
+            windows, fused, _cues(90, MUSIC), "transcript", 200.0,
+            top=5, threshold=45.0)
+        self.assertEqual([w.id for w in selected], ["audio-001-100s"])
+        data = retention["audio-001-100s"]
+        self.assertTrue(data["retention_unverified"])
+        self.assertIsNone(data["retention_score"])
+        self.assertIsNone(data["retention_passed"])
+        self.assertEqual(
+            data["retention_unverified_code"], "no_speech_in_transcript")
+        self.assertIn("retention-unverified", note)
+
     def test_no_candidate_passes_says_so_honestly(self):
         windows = [_win("audio-001-100s", 100.0, multiplier=9.0)]
-        fused = {windows[0].id: {"signals": ["volume"], "tier": 3,
-                                 "priority_label": "Volume only",
-                                 "chat_score": 0.0, "volume_score": 9.0,
-                                 "combined_score": 9.0,
-                                 "audio_peak_time": 100.0, "source": "audio"}}
+        fused = {windows[0].id: {"signals": [], "tier": 2,
+                                 "priority_label": "Transcript moment",
+                                 "chat_score": 0.0, "volume_score": 0.0,
+                                 "combined_score": 0.0,
+                                 "audio_peak_time": None, "source": "transcript"}}
         selected, _retention, rejected, note = evaluate_candidates(
-            windows, fused, _cues(90, MUSIC), "audio", 200.0,
+            windows, fused, _cues(90, PRODUCTION), "transcript", 200.0,
             top=5, threshold=45.0)
         self.assertEqual(selected, [])
         self.assertEqual(len(rejected), 1)
@@ -95,7 +117,7 @@ class TestSelection(unittest.TestCase):
     def test_no_transcript_is_unverified_not_faked(self):
         windows = [_win("audio-001-100s", 100.0)]
         selected, retention, rejected, note = evaluate_candidates(
-            windows, {}, [], "audio", 200.0, top=5, threshold=45.0)
+            windows, {}, [], "transcript", 200.0, top=5, threshold=45.0)
         self.assertEqual([w.id for w in selected], ["audio-001-100s"])
         self.assertTrue(retention["audio-001-100s"]["retention_unverified"])
         self.assertIsNone(retention["audio-001-100s"]["retention_score"])
@@ -106,19 +128,37 @@ class TestSelection(unittest.TestCase):
         # No spike windows at all, but the transcript has a real story.
         cues = _cues(490, STORY)
         selected, retention, _rejected, _note = evaluate_candidates(
-            [], {}, cues, "audio", 600.0, top=5, threshold=45.0)
+            [], {}, cues, "transcript", 600.0, top=5, threshold=45.0)
         self.assertTrue(selected, "transcript proposal should be selected")
         self.assertEqual(selected[0].source, "transcript")
         self.assertTrue(retention[selected[0].id]["retention_passed"])
 
 
+    def test_legacy_volume_fused_dict_normalised_to_transcript(self):
+        # Pre-2026-12-24 fused dicts (tier 3 / volume) handed in by an
+        # old caller are scored on transcript alone, labelled tier 2.
+        windows = [_win("audio-001-100s", 100.0, multiplier=99.0)]
+        fused = {windows[0].id: {"signals": ["volume"], "tier": 3,
+                                 "priority_label": "Volume only",
+                                 "chat_score": 0.0, "volume_score": 99.0,
+                                 "combined_score": 99.0,
+                                 "source": "audio"}}
+        selected, _ret, rejected, _note = evaluate_candidates(
+            windows, fused, _cues(90, PRODUCTION), "transcript", 200.0,
+            top=5, threshold=45.0)
+        self.assertEqual(selected, [])
+        self.assertEqual(rejected[0]["tier"], 2)
+        self.assertEqual(rejected[0]["priority_label"],
+                         "Transcript moment")
+
+
 class TestCoverageDedupeAndPassthrough(unittest.TestCase):
     def _fused(self, windows):
-        return {w.id: {"signals": ["volume"], "tier": 3,
-                       "priority_label": "Volume only", "chat_score": 0.0,
-                       "volume_score": w.multiplier,
-                       "combined_score": w.multiplier,
-                       "audio_peak_time": w.peak_time, "source": "audio"}
+        return {w.id: {"signals": [], "tier": 2,
+                       "priority_label": "Transcript moment", "chat_score": 0.0,
+                       "volume_score": 0.0,
+                       "combined_score": 0.0,
+                       "audio_peak_time": None, "source": "transcript"}
                 for w in windows}
 
     def test_untranscribed_candidate_not_vetoed_as_low_speech(self):
@@ -128,7 +168,7 @@ class TestCoverageDedupeAndPassthrough(unittest.TestCase):
         windows = [_win("audio-001-500s", 500.0, multiplier=3.0),
                    _win("audio-002-900s", 900.0, multiplier=9.0)]
         selected, retention, rejected, note = evaluate_candidates(
-            windows, self._fused(windows), _cues(490, STORY), "audio",
+            windows, self._fused(windows), _cues(490, STORY), "transcript",
             1000.0, top=5, threshold=45.0,
             transcript_coverage=[(465.0, 535.0)])
         ids = [w.id for w in selected]
@@ -148,7 +188,7 @@ class TestCoverageDedupeAndPassthrough(unittest.TestCase):
         windows = [_win("audio-001-100s", 100.0, multiplier=9.0),
                    _win("audio-002-500s", 500.0, multiplier=3.0)]
         selected, retention, rejected, _note = evaluate_candidates(
-            windows, self._fused(windows), _cues(490, STORY), "audio",
+            windows, self._fused(windows), _cues(490, STORY), "transcript",
             600.0, top=5, threshold=45.0,
             transcript_coverage=[(65.0, 135.0), (465.0, 535.0)])
         self.assertNotIn("audio-001-100s", [w.id for w in selected])
@@ -159,7 +199,7 @@ class TestCoverageDedupeAndPassthrough(unittest.TestCase):
     def test_no_transcript_flagged_with_reason(self):
         windows = [_win("audio-001-100s", 100.0)]
         _sel, retention, _rej, note = evaluate_candidates(
-            windows, {}, [], "audio", 200.0, top=5, threshold=45.0)
+            windows, {}, [], "transcript", 200.0, top=5, threshold=45.0)
         data = retention["audio-001-100s"]
         self.assertTrue(data["retention_unverified"])
         self.assertIn("retention bar did not reject",
@@ -172,7 +212,7 @@ class TestCoverageDedupeAndPassthrough(unittest.TestCase):
                    _win("audio-003-900s", 900.0, multiplier=3.0)]
         cues = _cues(490, STORY) + _cues(890, STORY)
         selected, _ret, rejected, note = evaluate_candidates(
-            windows, self._fused(windows), cues, "audio", 1000.0,
+            windows, self._fused(windows), cues, "transcript", 1000.0,
             top=5, threshold=45.0)
         ids = [w.id for w in selected]
         # Only one of the 500/505 pair is cut; the distinct 900 story is.
@@ -190,7 +230,7 @@ class TestCoverageDedupeAndPassthrough(unittest.TestCase):
                    _win("audio-002-104s", 104.0),
                    _win("audio-003-500s", 500.0)]
         selected, _ret, rejected, _note = evaluate_candidates(
-            windows, {}, [], "audio", 600.0, top=5, threshold=45.0)
+            windows, {}, [], "transcript", 600.0, top=5, threshold=45.0)
         self.assertEqual([w.id for w in selected],
                          ["audio-001-100s", "audio-003-500s"])
         self.assertTrue(any("near-duplicate" in " ".join(
@@ -216,7 +256,7 @@ class TestCoverageDedupeAndPassthrough(unittest.TestCase):
                         return_value=FakeScore()):
             selected, retention, _rej, _note = evaluate_candidates(
                 windows, self._fused(windows), _cues(490, STORY),
-                "audio", 600.0, top=5, threshold=45.0)
+                "transcript", 600.0, top=5, threshold=45.0)
         data = retention[selected[0].id]
         self.assertEqual(data["topic_label"], "storytime")
         self.assertEqual(data["context_reason"], "Self-contained anecdote.")
@@ -226,30 +266,30 @@ class TestCoverageDedupeAndPassthrough(unittest.TestCase):
 
 
 class TestPoolAllocationAndFallbacks(unittest.TestCase):
-    def test_pool_allocation_reserves_tier3_slots(self):
-        # 20 chat spikes + 10 volume-only in a pool of 20: tier 3 must
-        # not be starved out before scoring.
+    def test_pool_allocation_reserves_transcript_slots(self):
+        # 20 chat spikes + 10 transcript moments in a pool of 20:
+        # tier 2 must not be starved out before scoring.
         chat = [_win(f"clip-{i:03d}", 100.0 + i * 100, source="chat")
                 for i in range(20)]
-        audio = [_win(f"audio-{i:03d}", 5000.0 + i * 100)
+        audio = [_win(f"transcript-{i:03d}", 5000.0 + i * 100)
                  for i in range(10)]
         fused = {}
         for w in chat:
-            fused[w.id] = {"signals": ["chat"], "tier": 2,
-                           "priority_label": "Chat only"}
+            fused[w.id] = {"signals": ["chat"], "tier": 1,
+                           "priority_label": "Chat spike"}
         for w in audio:
-            fused[w.id] = {"signals": ["volume"], "tier": 3,
-                           "priority_label": "Volume only"}
+            fused[w.id] = {"signals": [], "tier": 2,
+                           "priority_label": "Transcript moment"}
         pool = allocate_candidate_pool(chat + audio, fused, 20)
         self.assertEqual(len(pool), 20)
         tiers = [fused[w.id]["tier"] for w in pool]
-        self.assertEqual(tiers.count(3), 5)
-        self.assertEqual(tiers.count(2), 15)
+        self.assertEqual(tiers.count(2), 5)
+        self.assertEqual(tiers.count(1), 15)
         # Tier priority in presentation order.
         self.assertEqual(tiers, sorted(tiers))
 
-    def test_evaluate_pool_size_scores_tier3_story(self):
-        # End to end: chat spikes over music, one volume-only story.
+    def test_evaluate_pool_size_scores_transcript_story(self):
+        # End to end: chat spikes over music, one transcript story.
         # With per-tier pool allocation the story is scored/selected
         # instead of being capped out by chat.
         chat = [_win(f"clip-{i:03d}", 100.0 + i * 100, source="chat")
@@ -257,22 +297,21 @@ class TestPoolAllocationAndFallbacks(unittest.TestCase):
         story_win = _win("audio-001-5000s", 5000.0, multiplier=3.0)
         fused = {}
         for w in chat:
-            fused[w.id] = {"signals": ["chat"], "tier": 2,
-                           "priority_label": "Chat only",
+            fused[w.id] = {"signals": ["chat"], "tier": 1,
+                           "priority_label": "Chat spike",
                            "chat_score": 5.0, "volume_score": 0.0,
                            "combined_score": 5.0, "source": "chat"}
-        fused[story_win.id] = {"signals": ["volume"], "tier": 3,
-                               "priority_label": "Volume only",
-                               "chat_score": 0.0, "volume_score": 3.0,
-                               "combined_score": 3.0, "source": "audio"}
+        fused[story_win.id] = {"signals": [], "tier": 2,
+                               "priority_label": "Transcript moment",
+                               "chat_score": 0.0, "volume_score": 0.0,
+                               "combined_score": 0.0, "source": "transcript"}
         cues = []
         for w in chat:
             cues += _cues(w.peak_time - 10, MUSIC)
         cues += _cues(4990, STORY)
         selected, retention, _rejected, _note = evaluate_candidates(
             chat + [story_win], fused, cues, "chat", 6000.0,
-            top=5, threshold=45.0, pool_size=20,
-            volume_available=True)
+            top=5, threshold=45.0, pool_size=20)
         self.assertIn("audio-001-5000s", [w.id for w in selected])
         self.assertTrue(
             retention["audio-001-5000s"]["retention_passed"])
@@ -283,13 +322,13 @@ class TestPoolAllocationAndFallbacks(unittest.TestCase):
         # retention-unverified rather than all vetoed for low speech.
         windows = [_win("audio-001-1000s", 1000.0),
                    _win("audio-002-3000s", 3000.0)]
-        fused = {w.id: {"signals": ["volume"], "tier": 3,
-                        "priority_label": "Volume only",
-                        "volume_score": w.multiplier, "source": "audio"}
+        fused = {w.id: {"signals": [], "tier": 2,
+                        "priority_label": "Transcript moment",
+                        "volume_score": 0.0, "source": "transcript"}
                  for w in windows}
         cues = [Cue(t, t + 30, "[music]") for t in range(0, 7200, 30)]
         selected, retention, rejected, note = evaluate_candidates(
-            windows, fused, cues, "audio", 7200.0, top=5, threshold=45.0)
+            windows, fused, cues, "transcript", 7200.0, top=5, threshold=45.0)
         self.assertEqual(len(selected), 2)
         for w in selected:
             data = retention[w.id]
@@ -303,7 +342,7 @@ class TestPoolAllocationAndFallbacks(unittest.TestCase):
     def test_transcript_proposal_gets_no_chat_bonus_from_own_words(self):
         # Chat replay exists; the only moment is a transcript story.
         # Its own words must not appear as sample chat or earn chat
-        # score, and available-but-not-spiking volume scores 0.
+        # score. (volume_available is a deprecated no-op.)
         cues = _cues(490, STORY)
         selected, retention, _rejected, _note = evaluate_candidates(
             [], {}, cues, "chat", 600.0, top=5, threshold=45.0,

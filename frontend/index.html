@@ -13,7 +13,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0a0a0b">
-  <meta name="description" content="Paste a stream link and get 9:16 clips from the moments chat and volume spiked.">
+  <meta name="description" content="Paste a stream link and get 9:16 clips from chat spikes and transcript moments.">
   <title>Stream Clipper — Turn streams into Reels</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
@@ -40,16 +40,16 @@
     <!-- Hero composer -->
     <section class="hero" aria-labelledby="composer-heading">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Chat + volume spike finder</p>
+        <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Chat spike + transcript finder</p>
         <h1 id="composer-heading">Turn streams<br>into <em class="accent-word">Reels.</em></h1>
         <p class="hero-sub">
-          Paste a stream link. We find the moments chat exploded and the audio
-          peaked, then cut them into vertical clips ready to review.
+          Paste a stream link. We find the moments chat exploded — or, without
+          chat replay, the best moments in the transcript — then cut vertical
+          clips ready to review. Loudness is never used.
         </p>
         <ul class="tier-legend" aria-label="How clips are ranked">
-          <li><span class="tier-chip tier-1">Tier 1</span> Chat + volume</li>
-          <li><span class="tier-chip tier-2">Tier 2</span> Chat only</li>
-          <li><span class="tier-chip tier-3">Tier 3</span> Volume only</li>
+          <li><span class="tier-chip tier-1">Tier 1</span> Chat spike</li>
+          <li><span class="tier-chip tier-2">Tier 2</span> Transcript moment</li>
         </ul>
       </div>
 
@@ -57,7 +57,7 @@
       <div class="hero-phone" aria-hidden="true">
         <div class="phone">
           <span class="phone-notch"></span>
-          <span class="phone-badge">Tier 1 · Chat + volume</span>
+          <span class="phone-badge">Tier 1 · Chat spike</span>
           <span class="phone-score">4.2× spike</span>
           <span class="phone-play">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"/></svg>
@@ -81,7 +81,7 @@
           </div>
           <p class="platform-note" id="platform-note" aria-live="polite">
             YouTube and Twitch links get chat-spike detection when chat replay is available.
-            Other platforms fall back to audio peaks, clearly labelled as audio.
+            Without chat replay, only transcript moments can be clipped.
           </p>
           <p class="field-error" id="url-error" role="alert" hidden></p>
 
@@ -122,7 +122,15 @@
                 <span class="field-label" id="mode-label">Vertical framing</span>
                 <div class="segmented" role="radiogroup" aria-labelledby="mode-label">
                   <span class="segment">
-                    <input type="radio" id="mode-split" name="mode" value="split" checked>
+                    <input type="radio" id="mode-auto" name="mode" value="auto" checked>
+                    <label for="mode-auto">Auto</label>
+                  </span>
+                  <span class="segment">
+                    <input type="radio" id="mode-fullscreen" name="mode" value="fullscreen">
+                    <label for="mode-fullscreen">Full-screen</label>
+                  </span>
+                  <span class="segment">
+                    <input type="radio" id="mode-split" name="mode" value="split">
                     <label for="mode-split">Split (game / face)</label>
                   </span>
                   <span class="segment">
@@ -134,7 +142,18 @@
                     <label for="mode-crop">Centre crop</label>
                   </span>
                 </div>
-                <p class="hint">How the stream is fitted into a 9:16 reel.</p>
+                <p class="hint">Auto: split only when a corner facecam sits over gameplay; no facecam or IRL / Just Chatting goes single full-screen. The rest are manual overrides.</p>
+              </div>
+              <div class="field">
+                <label for="set-facecam">Facecam</label>
+                <select id="set-facecam">
+                  <option value="bottom-left" selected>Bottom-left corner</option>
+                  <option value="bottom-right">Bottom-right corner</option>
+                  <option value="top-left">Top-left corner</option>
+                  <option value="top-right">Top-right corner</option>
+                  <option value="none">None — no facecam (auto goes full-screen)</option>
+                </select>
+                <p class="hint">Where the streamer's corner facecam sits in the source.</p>
               </div>
               <div class="field">
                 <label for="set-top">Maximum clips</label>
@@ -189,22 +208,9 @@
                 <p class="hint">Hook card, spike badge, progress bar and a gentle punch-in at the peak.</p>
               </div>
               <div class="field">
-                <label for="set-volume-sensitivity">Volume sensitivity</label>
-                <input id="set-volume-sensitivity" type="number" min="1" max="10" step="0.1" value="1.5">
-                <p class="hint">Minimum loudness spike that counts. Clips rank: chat + volume first, then chat only, then volume only.</p>
-              </div>
-              <div class="field">
-                <label for="set-require-both">Volume must match chat</label>
-                <select id="set-require-both">
-                  <option value="false" selected>No — volume-only clips fill remaining slots</option>
-                  <option value="true">Yes — only clip volume spikes that match chat</option>
-                </select>
-                <p class="hint">Strict: volume-only moments are never cut. If a stream has no chat replay, that means no clips at all.</p>
-              </div>
-              <div class="field">
                 <label for="set-retention-threshold">Retention bar (0–100)</label>
                 <input id="set-retention-threshold" type="number" min="0" max="100" step="1" value="45">
-                <p class="hint">Only applies when a transcript is available (platform captions or Whisper): then moments below this are rejected, however loud they are. Without a transcript the bar cannot reject anything — retention is labelled unverified and clips are ranked by chat/volume only.</p>
+                <p class="hint">Only applies when a transcript is available (platform captions or Whisper): then moments below this are rejected however big the chat spike was. Without a transcript the bar cannot reject anything — retention is labelled unverified and chat spikes are ranked by chat score only. Without chat replay, captions are the only way to find moments (Whisper transcribes the whole VOD).</p>
               </div>
               <div class="field">
                 <label for="set-max-height">Maximum height</label>
@@ -228,7 +234,7 @@
     <!-- How it works -->
     <ol class="how" aria-label="How it works">
       <li><span class="how-num">1</span><div><strong>Paste a link</strong><span>YouTube, Twitch, or any VOD yt-dlp can read.</span></div></li>
-      <li><span class="how-num">2</span><div><strong>We find moments worth watching</strong><span>Chat, volume, speech, hook and story scored for retention when a transcript is available; weak moments are rejected with reasons, otherwise clips are labelled unverified.</span></div></li>
+      <li><span class="how-num">2</span><div><strong>We find moments worth watching</strong><span>Chat, speech, hook and story scored for retention when a transcript is available; weak moments are rejected with reasons, otherwise clips are labelled unverified.</span></div></li>
       <li><span class="how-num">3</span><div><strong>Review your Reels</strong><span>9:16 clips with captions and motion, ready to download.</span></div></li>
     </ol>
 
@@ -241,7 +247,7 @@
       <div class="progress-track" aria-hidden="true"><span class="progress-fill" id="progress-fill"></span></div>
       <ol class="steps" id="steps">
         <li data-step="download"><span class="step-dot" aria-hidden="true"></span>Downloading</li>
-        <li data-step="detect"><span class="step-dot" aria-hidden="true"></span>Analyzing chat + volume</li>
+        <li data-step="detect"><span class="step-dot" aria-hidden="true"></span>Analyzing chat + transcript</li>
         <li data-step="cut"><span class="step-dot" aria-hidden="true"></span>Cutting + captions</li>
         <li data-step="done"><span class="step-dot" aria-hidden="true"></span>Done</li>
       </ol>

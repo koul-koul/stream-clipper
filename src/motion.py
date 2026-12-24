@@ -172,7 +172,7 @@ def build_motion_ass(
     ``peak_offset_seconds`` is the spike moment *relative to the clip start*
     (``window.peak_time - window.clip_start``); it is clamped into the clip.
     ``spike_label`` is the hook text, e.g. ``"3.2x chat spike!"`` or
-    ``"Audio peak"`` — keep it short; it is upper-cased for the hook card.
+    ``"Transcript moment"`` — keep it short; it is upper-cased for the hook card.
     ``spike_score`` (e.g. the window multiplier) makes the badge read
     ``"3.2x SPIKE"``; without it the badge reads ``"SPIKE"``.
 

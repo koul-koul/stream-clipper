@@ -2,7 +2,9 @@
 
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from src import fetch_stream
 
@@ -62,6 +64,25 @@ class TestTwitchChat(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             fetch_stream.fetch_twitch_chat_messages("123", opener=opener)
+
+
+class TestSourceMetadata(unittest.TestCase):
+    def test_category_flows_for_auto_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "vid.mp4"
+            (Path(tmp) / "vid.info.json").write_text(json.dumps({
+                "title": "IRL day", "channel": "Someone",
+                "extractor_key": "Youtube",
+                "categories": ["Travel & Events"]}))
+            meta = fetch_stream.load_source_metadata(video)
+        self.assertEqual(meta["category"], "Travel & Events")
+        self.assertEqual(meta["categories"], ["Travel & Events"])
+        self.assertEqual(meta["source_title"], "IRL day")
+
+    def test_missing_sidecar_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                fetch_stream.load_source_metadata(Path(tmp) / "x.mp4"), {})
 
 
 if __name__ == "__main__":
